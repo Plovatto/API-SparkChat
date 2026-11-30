@@ -9,6 +9,8 @@ import {
   CAMERA_RIDS,
   MAX_LAYER_UPDATES_PER_REQUEST,
   MAX_PULLS_PER_REQUEST,
+  type CallSerializer,
+  type CountedPull,
   type GroupCallMediaControl,
   type GroupCallMediaRoutes,
   type GroupCallRecord,
@@ -16,6 +18,8 @@ import {
   type GroupTopology,
   type LeaseGrantResult,
   type LeaseHolder,
+  type MaintainedCall,
+  type MediaMaintenanceResult,
   type NewSfuTrack,
   type ParticipantLease,
   type SessionDescription,
@@ -28,12 +32,25 @@ import {
   type SfuTrackRecord,
   type SimulcastLayer,
 } from './group-call.types.js';
-import { SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
-import { coverageFor, planLease, videoAllowed, type AdmissionPurpose, type LeaseCoverage, type SfuLeases } from './sfu-lease.js';
+import { SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuSessionTrack, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
+import {
+  commitmentBytes,
+  coverageFor,
+  nextLeaseWindow,
+  planLease,
+  SFU_CLOSE_GRACE_MS,
+  SFU_LEASE_MS,
+  SFU_RENEW_BEFORE_EXPIRY_MS,
+  videoAllowed,
+  type AdmissionPurpose,
+  type LeaseCoverage,
+  type SfuLeases,
+} from './sfu-lease.js';
 import { assertAnswer, assertOffer, assertPublishOffer } from './sfu-sdp.js';
 
 const SFU_TOPOLOGIES = new Set<GroupTopology>(['sfu', 'to-direct']);
 const VIDEO_KINDS = new Set<SfuTrackKind>(['camera', 'screen']);
+const NO_COVERAGE: LeaseCoverage = { audio: 0, video: 0 };
 
 interface SfuContext {
   call: GroupCallRecord;
@@ -82,8 +99,30 @@ function invalidPayload(): AppError {
   return AppError.of('validation.invalidPayload');
 }
 
+function excessPulls(pulls: CountedPull[], allowed: number): SfuTrackRecord[] {
+  const excess = pulls.length - allowed;
+  if (excess <= 0) {
+    return [];
+  }
+  return pulls
+    .map((pull, index) => ({ pull, index }))
+    .filter(({ pull }) => pull.track.closeRequestedAt === null)
+    .sort((a, b) => Number(b.pull.sourceClosing) - Number(a.pull.sourceClosing) || b.index - a.index)
+    .slice(0, excess)
+    .map(({ pull }) => pull.track);
+}
+
+function bySession<T extends { sessionId: string }>(items: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    groups.set(item.sessionId, [...(groups.get(item.sessionId) ?? []), item]);
+  }
+  return groups;
+}
+
 export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRoutes {
   private readonly queue = new KeyedSerialQueue();
+  private readonly suspects = new Map<string, { participantId: string; since: number }>();
   private readonly now: () => number;
 
   constructor(
@@ -172,11 +211,13 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         pulls.push({ item, source, rid: item.kind === 'camera' ? cameraRid(level, item.layer) : null });
       }
       this.requireCoverage(participant, await this.repository.openPullCounts(participant.id), videoCount(pulls.map((pull) => pull.item.kind)));
-      const response = await this.provider(() =>
-        this.sfu.addRemoteTracks(
-          session.id,
-          pulls.map(({ source, rid }) => ({ sessionId: source.sessionId, trackName: source.track.trackName, ...(rid ? { preferredRid: rid } : {}) })),
-        ),
+      const response = await this.provider(
+        () =>
+          this.sfu.addRemoteTracks(
+            session.id,
+            pulls.map(({ source, rid }) => ({ sessionId: source.sessionId, trackName: source.track.trackName, ...(rid ? { preferredRid: rid } : {}) })),
+          ),
+        session,
       );
       const matched: Matched<(typeof pulls)[number]>[] = pulls.map((pull, index) => ({ item: pull, result: resultFor(response.tracks, pull.source.track.trackName, index) }));
       const accepted = matched.filter((entry): entry is { item: (typeof pulls)[number]; result: SfuTrackResult } => succeeded(entry.result));
@@ -193,7 +234,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         rid: item.rid,
         createdAt,
       }));
-      await this.persistTracks(session.id, rows, unmatchedMids(response.tracks, accepted.map((entry) => entry.result)));
+      await this.persistTracks(session, rows, unmatchedMids(response.tracks, accepted.map((entry) => entry.result)));
       return {
         ...negotiation(response),
         tracks: matched.map(({ item, result }) => ({ userId: item.item.userId, kind: item.item.kind, mid: succeeded(result) ? result.mid : null })),
@@ -320,6 +361,42 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     await Promise.all(participantIds.map((participantId) => this.queue.run(participantId, () => this.closeSessionsOf(participantId))));
   }
 
+  async runMaintenance(liveCalls: MaintainedCall[], options: { serialize?: CallSerializer } = {}): Promise<MediaMaintenanceResult> {
+    const serialize: CallSerializer = options.serialize ?? ((_callId, task) => task());
+    const result: MediaMaintenanceResult = { expired: [], endCalls: [] };
+    for (const entry of liveCalls) {
+      await this.guarded('Group call media maintenance failed', async () => {
+        const outcome = await serialize(entry.call.id, () => this.maintainCall(entry));
+        result.expired.push(...outcome.expired);
+        if (outcome.end) {
+          result.endCalls.push({ callId: entry.call.id, reason: 'quota-exhausted' });
+        }
+      });
+    }
+    await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
+    await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
+    await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
+    return result;
+  }
+
+  async retryCloses(): Promise<void> {
+    const retried = new Set<string>();
+    for (const session of await this.repository.overdueSessions(this.now())) {
+      retried.add(session.id);
+      await this.guarded('Failed to retry an sfu close', () => this.queue.run(session.participantId, () => this.retrySession(session.id)));
+    }
+    await this.reconcileSuspects(retried);
+  }
+
+  async enforceLevel(): Promise<void> {
+    const { level } = await this.budget.snapshot();
+    if (!videoAllowed(level)) {
+      await this.closeEverySession();
+    } else if (level !== 'normal') {
+      await this.lowerCameraLayers();
+    }
+  }
+
   private async authorised<T>(actor: SfuActor, needsLease: boolean, task: (context: SfuContext) => Promise<T>): Promise<T> {
     const found = await this.repository.findActiveForUser(actor.userId);
     if (!found) {
@@ -380,12 +457,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     input: { sessionDescription: SessionDescription; tracks: SfuPublishTrack[] },
   ): Promise<SfuNegotiation & { tracks: (SfuPublishTrack & { ok: boolean })[] }> {
     const requested = input.tracks.map((track) => ({ ...track, trackName: `${track.kind}-${randomBytes(9).toString('base64url')}` }));
-    const response = await this.provider(() =>
-      this.sfu.addLocalTracks(
-        session.id,
-        input.sessionDescription,
-        requested.map(({ mid, trackName }) => ({ mid, trackName })),
-      ),
+    const response = await this.provider(
+      () =>
+        this.sfu.addLocalTracks(
+          session.id,
+          input.sessionDescription,
+          requested.map(({ mid, trackName }) => ({ mid, trackName })),
+        ),
+      session,
     );
     const matched = requested.map((track, index) => {
       const result = resultFor(response.tracks, track.trackName, index);
@@ -398,28 +477,32 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         : [],
     );
     const accepted = matched.flatMap(({ result }) => (result ? [result] : []));
-    await this.persistTracks(session.id, rows, unmatchedMids(response.tracks, accepted));
+    await this.persistTracks(session, rows, unmatchedMids(response.tracks, accepted));
     return { ...negotiation(response), tracks: matched.map(({ track, result }) => ({ mid: track.mid, kind: track.kind, ok: result !== undefined })) };
   }
 
-  private async persistTracks(sessionId: string, rows: NewSfuTrack[], unmatched: string[]): Promise<void> {
+  private async persistTracks(session: SfuSessionRecord, rows: NewSfuTrack[], unmatched: string[]): Promise<void> {
     try {
       await this.repository.insertTracks(rows);
     } catch (error) {
-      await this.forceClose(sessionId, [...rows.map((row) => row.mid), ...unmatched]);
+      await this.forceClose(session, [...rows.map((row) => row.mid), ...unmatched]);
       throw error;
     }
-    await this.forceClose(sessionId, unmatched);
+    await this.forceClose(session, unmatched);
   }
 
-  private async forceClose(sessionId: string, mids: string[]): Promise<void> {
+  private async forceClose(session: SfuSessionRecord, mids: string[]): Promise<void> {
     if (mids.length === 0) {
       return;
     }
     try {
-      await this.sfu.closeTracks(sessionId, mids);
+      const response = await this.sfu.closeTracks(session.id, mids);
+      if (!mids.every((mid) => succeeded(response.tracks.find((result) => result.mid === mid)))) {
+        this.suspect(session);
+      }
     } catch (err) {
-      logger.error({ err, sessionId }, 'Failed to force close unrecorded sfu tracks');
+      logger.error({ err, sessionId: session.id }, 'Failed to force close unrecorded sfu tracks');
+      this.suspect(session);
     }
   }
 
@@ -434,28 +517,221 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   private async closeSession(session: SfuSessionRecord): Promise<number> {
     const open = await this.repository.openTracks(session.id);
     const tracks = [...open.filter((track) => track.direction === 'pull'), ...open.filter((track) => track.direction === 'publish')];
-    const requestedAt = this.now();
-    await this.repository.markCloseRequested(
-      tracks.map((track) => track.id),
-      requestedAt,
-    );
-    await this.repository.markSessionCloseRequested(session.id, requestedAt);
-    if (tracks.length > 0) {
-      try {
-        const response = await this.sfu.closeTracks(
-          session.id,
-          tracks.map((track) => track.mid),
-        );
-        await this.markResults(tracks, response.tracks);
-      } catch (err) {
-        logger.warn({ err, sessionId: session.id }, 'Failed to force close sfu tracks; the close stays requested');
-        return tracks.length;
-      }
+    await this.repository.markSessionCloseRequested(session.id, this.now());
+    if (!(await this.forceCloseTracks(session.id, tracks))) {
+      return tracks.length;
     }
     if ((await this.repository.openTracks(session.id)).length === 0) {
       await this.repository.markSessionClosed(session.id, this.now());
     }
     return tracks.length;
+  }
+
+  private async forceCloseTracks(sessionId: string, tracks: SfuTrackRecord[]): Promise<boolean> {
+    if (tracks.length === 0) {
+      return true;
+    }
+    await this.repository.markCloseRequested(
+      tracks.map((track) => track.id),
+      this.now(),
+    );
+    try {
+      const response = await this.sfu.closeTracks(
+        sessionId,
+        tracks.map((track) => track.mid),
+      );
+      await this.markResults(tracks, response.tracks);
+      return true;
+    } catch (err) {
+      logger.warn({ err, sessionId }, 'Failed to force close sfu tracks; the close stays requested');
+      return false;
+    }
+  }
+
+  private async retrySession(sessionId: string): Promise<void> {
+    const session = await this.repository.findSession(sessionId);
+    if (!session || session.closedAt !== null) {
+      return;
+    }
+    const whole = session.closeRequestedAt !== null;
+    const open = await this.repository.openTracks(session.id);
+    const pending = whole ? open : open.filter((track) => track.closeRequestedAt !== null);
+    await this.forceCloseTracks(session.id, pending);
+    const stillOpen = await this.repository.openTracks(session.id);
+    const failed = stillOpen.filter((track) => pending.some((candidate) => candidate.id === track.id));
+    if ((failed.length > 0 || this.suspects.has(session.id)) && !(await this.reconcile(session.id, failed))) {
+      return;
+    }
+    if (whole && (await this.repository.openTracks(session.id)).length === 0) {
+      await this.repository.markSessionClosed(session.id, this.now());
+    }
+  }
+
+  private async reconcile(sessionId: string, unconfirmed: SfuTrackRecord[]): Promise<boolean> {
+    let reported: SfuSessionTrack[];
+    try {
+      reported = await this.sfu.getSession(sessionId);
+    } catch (err) {
+      logger.warn({ err, sessionId }, 'Failed to read an sfu session; its closes stay requested');
+      return false;
+    }
+    const active = reported.filter((track) => track.status !== 'inactive');
+    const gone = unconfirmed.filter((track) => !active.some((reportedTrack) => reportedTrack.mid === track.mid));
+    await this.repository.markClosed(
+      gone.map((track) => track.id),
+      this.now(),
+    );
+    const rows = await this.repository.openTracks(sessionId);
+    const orphans = active.filter((track) => !rows.some((row) => row.mid === track.mid)).map((track) => track.mid);
+    if (orphans.length === 0) {
+      return true;
+    }
+    try {
+      const response = await this.sfu.closeTracks(sessionId, orphans);
+      return orphans.every((mid) => succeeded(response.tracks.find((result) => result.mid === mid)));
+    } catch (err) {
+      logger.warn({ err, sessionId }, 'Failed to force close unrecorded sfu tracks');
+      return false;
+    }
+  }
+
+  private async reconcileSuspects(skip: Set<string>): Promise<void> {
+    for (const [sessionId, suspect] of [...this.suspects]) {
+      if (skip.has(sessionId)) {
+        continue;
+      }
+      await this.guarded('Failed to reconcile an sfu session', async () => {
+        const settled = await this.queue.run(suspect.participantId, () => this.reconcile(sessionId, []));
+        if (settled && this.now() - suspect.since >= SFU_CLOSE_GRACE_MS) {
+          this.suspects.delete(sessionId);
+        }
+      });
+    }
+  }
+
+  private async maintainCall({ call: listed, live }: MaintainedCall): Promise<{ expired: string[]; end: boolean }> {
+    const call = await this.repository.findById(listed.id);
+    if (!call || call.state !== 'active') {
+      return { expired: [], end: false };
+    }
+    const onSfu = SFU_TOPOLOGIES.has(call.topology);
+    const { level } = await this.budget.snapshot();
+    const participants = await this.repository.activeParticipants(call.id);
+    if (onSfu && videoAllowed(level)) {
+      for (const participant of participants.filter(live)) {
+        await this.renew(participant, participants.length, level);
+      }
+    }
+    const expired: string[] = [];
+    for (const participant of await this.repository.activeParticipants(call.id)) {
+      if (onSfu && !this.leaseInForce(participant)) {
+        await this.closeParticipant(participant, { tail: false });
+        expired.push(participant.id);
+        continue;
+      }
+      await this.queue.run(participant.id, () => this.closeExcessPulls(participant));
+    }
+    return { expired, end: onSfu && !videoAllowed(level) };
+  }
+
+  private async renew(participant: GroupParticipantRecord, activeCount: number, level: QuotaLevel): Promise<void> {
+    const current = this.leaseInForce(participant);
+    const now = this.now();
+    if (!current || current.expiresAtMs - now > SFU_RENEW_BEFORE_EXPIRY_MS) {
+      return;
+    }
+    const next = nextLeaseWindow(coverageFor(activeCount, level), now);
+    if (commitmentBytes(current.window, next, now) === 0) {
+      return;
+    }
+    if (await this.leases.grant({ userId: participant.userId, previous: current.window, next, purpose: 'renew' })) {
+      await this.repository.setLease(participant.id, { window: next, expiresAtMs: now + SFU_LEASE_MS });
+    }
+  }
+
+  private async closeExcessPulls(participant: GroupParticipantRecord): Promise<void> {
+    const coverage = this.leaseInForce(participant)?.window.coverage ?? NO_COVERAGE;
+    const pulls = await this.repository.countedPulls(participant.id);
+    const excess = [
+      ...excessPulls(
+        pulls.filter((pull) => !VIDEO_KINDS.has(pull.track.kind)),
+        coverage.audio,
+      ),
+      ...excessPulls(
+        pulls.filter((pull) => VIDEO_KINDS.has(pull.track.kind)),
+        coverage.video,
+      ),
+    ];
+    for (const [sessionId, tracks] of bySession(excess)) {
+      await this.forceCloseTracks(sessionId, tracks);
+    }
+  }
+
+  private async recordOverruns(): Promise<void> {
+    const now = this.now();
+    const before = now - SFU_CLOSE_GRACE_MS;
+    for (const session of await this.repository.overdueSessions(before)) {
+      if (session.overrunUntil !== null && session.overrunUntil > now) {
+        continue;
+      }
+      await this.guarded('Failed to record an sfu overrun', async () => {
+        const coverage = await this.overrunCoverage(session, before);
+        if (coverage.audio + coverage.video === 0) {
+          return;
+        }
+        await this.leases.recordOverrun(session.userId, coverage);
+        await this.repository.setOverrunUntil(session.id, now + SFU_LEASE_MS);
+      });
+    }
+  }
+
+  private async overrunCoverage(session: SfuSessionRecord, before: number): Promise<LeaseCoverage> {
+    const whole = session.closeRequestedAt !== null && session.closeRequestedAt <= before;
+    const overdue = (track: SfuTrackRecord) => whole || (track.closeRequestedAt !== null && track.closeRequestedAt <= before);
+    const pulls = (await this.repository.openTracks(session.id)).filter((track) => track.direction === 'pull' && overdue(track));
+    const counted = videoCount(pulls.map((track) => track.kind));
+    if (!whole) {
+      return counted;
+    }
+    const participant = await this.repository.findParticipant(session.participantId);
+    return {
+      audio: Math.max(counted.audio, participant?.leaseAudio ?? 0),
+      video: Math.max(counted.video, participant?.leaseVideo ?? 0),
+    };
+  }
+
+  private async lowerCameraLayers(): Promise<void> {
+    const pulls = (await this.repository.openVideoPulls()).filter(
+      ({ track }) => track.kind === 'camera' && track.rid === CAMERA_RIDS.high && track.closeRequestedAt === null,
+    );
+    for (const [sessionId, group] of bySession(pulls.map((pull) => ({ ...pull, sessionId: pull.track.sessionId })))) {
+      await this.guarded('Failed to move sfu camera pulls to the low layer', async () => {
+        const results = await this.sfu.updateRids(
+          sessionId,
+          group.map((pull) => ({ mid: pull.track.mid, sessionId: pull.publisherSessionId, trackName: pull.publisherTrackName, preferredRid: CAMERA_RIDS.low })),
+        );
+        await this.repository.setRid(
+          group.filter((pull) => succeeded(results.find((result) => result.mid === pull.track.mid))).map((pull) => pull.track.id),
+          CAMERA_RIDS.low,
+        );
+      });
+    }
+  }
+
+  private async closeEverySession(): Promise<void> {
+    for (const session of await this.repository.unclosedSessions()) {
+      if (session.closeRequestedAt === null) {
+        await this.guarded('Failed to force close an sfu session at the hard stop', () => this.queue.run(session.participantId, () => this.closeSession(session)));
+      }
+    }
+  }
+
+  private async guarded(message: string, task: () => Promise<unknown>): Promise<void> {
+    try {
+      await task();
+    } catch (err) {
+      logger.error({ err }, message);
+    }
   }
 
   private async markResults(tracks: SfuTrackRecord[], results: SfuTrackResult[]): Promise<void> {
@@ -466,7 +742,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     );
   }
 
-  private async provider<T>(task: () => Promise<T>): Promise<T> {
+  private async provider<T>(task: () => Promise<T>, addingTo?: SfuSessionRecord): Promise<T> {
     try {
       return await task();
     } catch (err) {
@@ -474,7 +750,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         throw err;
       }
       logger.warn({ err }, 'SFU request failed');
+      if (addingTo) {
+        this.suspect(addingTo);
+      }
       throw AppError.of('groupCall.sfuFailed');
     }
+  }
+
+  private suspect(session: SfuSessionRecord): void {
+    this.suspects.set(session.id, { participantId: session.participantId, since: this.now() });
   }
 }

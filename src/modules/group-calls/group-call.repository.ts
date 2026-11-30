@@ -9,6 +9,7 @@ import { isUniqueViolation } from '../../database/unique-violation.js';
 import { relayWindowSeconds } from '../calls/index.js';
 import {
   MAX_GROUP_CALL_PARTICIPANTS,
+  type CountedPull,
   type GroupCallEndReason,
   type GroupCallOrigin,
   type GroupCallRecord,
@@ -58,6 +59,15 @@ const sourceTracks = alias(groupCallTracks, 'source_tracks');
 
 function openSession() {
   return and(isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt));
+}
+
+function countedPullsOf(participantId: string) {
+  return and(
+    eq(groupCallSfuSessions.participantId, participantId),
+    eq(groupCallTracks.direction, 'pull'),
+    isNull(groupCallTracks.closedAt),
+    isNull(sourceTracks.closedAt),
+  );
 }
 
 function toInviteRecord(row: typeof groupCallInvites.$inferSelect): GroupInviteRecord {
@@ -445,12 +455,27 @@ export class GroupCallRepository implements SfuUsageSource {
   }
 
   async overdueSessions(beforeMs: number): Promise<SfuSessionRecord[]> {
-    const { closedAt, closeRequestedAt } = groupCallSfuSessions;
+    const { id, closedAt, closeRequestedAt } = groupCallSfuSessions;
+    const overdueTrack = sql`EXISTS (SELECT 1 FROM group_call_tracks WHERE session_id = ${id} AND closed_at IS NULL AND close_requested_at IS NOT NULL AND close_requested_at <= ${beforeMs})`;
     return this.db
       .select()
       .from(groupCallSfuSessions)
-      .where(and(isNull(closedAt), isNotNull(closeRequestedAt), lte(closeRequestedAt, beforeMs)))
-      .orderBy(asc(closeRequestedAt));
+      .where(and(isNull(closedAt), or(and(isNotNull(closeRequestedAt), lte(closeRequestedAt, beforeMs)), overdueTrack)))
+      .orderBy(asc(groupCallSfuSessions.createdAt));
+  }
+
+  async findSession(sessionId: string): Promise<SfuSessionRecord | null> {
+    const [row] = await this.db.select().from(groupCallSfuSessions).where(eq(groupCallSfuSessions.id, sessionId));
+    return row ?? null;
+  }
+
+  async findParticipant(participantId: string): Promise<GroupParticipantRecord | null> {
+    const [row] = await this.db.select().from(groupCallParticipants).where(eq(groupCallParticipants.id, participantId));
+    return row ? toParticipantRecord(row) : null;
+  }
+
+  async setOverrunUntil(sessionId: string, untilMs: number): Promise<void> {
+    await this.db.update(groupCallSfuSessions).set({ overrunUntil: untilMs }).where(eq(groupCallSfuSessions.id, sessionId));
   }
 
   async participantIdsOf(callId: string): Promise<string[]> {
@@ -479,20 +504,24 @@ export class GroupCallRepository implements SfuUsageSource {
       .from(groupCallTracks)
       .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
       .leftJoin(sourceTracks, eq(sourceTracks.id, groupCallTracks.sourceTrackId))
-      .where(
-        and(
-          eq(groupCallSfuSessions.participantId, participantId),
-          eq(groupCallTracks.direction, 'pull'),
-          isNull(groupCallTracks.closedAt),
-          isNull(sourceTracks.closedAt),
-        ),
-      )
+      .where(countedPullsOf(participantId))
       .groupBy(groupCallTracks.kind);
     return rows.reduce<LeaseCoverage>(
       (coverage, row) =>
         row.kind === 'audio' ? { ...coverage, audio: coverage.audio + Number(row.count) } : { ...coverage, video: coverage.video + Number(row.count) },
       { audio: 0, video: 0 },
     );
+  }
+
+  async countedPulls(participantId: string): Promise<CountedPull[]> {
+    const rows = await this.db
+      .select({ track: groupCallTracks, sourceCloseRequestedAt: sourceTracks.closeRequestedAt })
+      .from(groupCallTracks)
+      .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
+      .leftJoin(sourceTracks, eq(sourceTracks.id, groupCallTracks.sourceTrackId))
+      .where(countedPullsOf(participantId))
+      .orderBy(asc(groupCallTracks.createdAt), sql`${groupCallTracks}.rowid`);
+    return rows.map((row) => ({ track: toTrackRecord(row.track), sourceClosing: row.sourceCloseRequestedAt !== null }));
   }
 
   async findOpenPublished(callId: string, userId: string, kind: SfuTrackKind): Promise<{ track: SfuTrackRecord; sessionId: string } | null> {

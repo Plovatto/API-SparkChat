@@ -1,5 +1,5 @@
 import type { SessionDescription } from '@/modules/group-calls/group-call.types.js';
-import type { SfuProvider, SfuTrackResult, SfuTracksResponse } from '@/modules/group-calls/sfu-client.js';
+import type { SfuProvider, SfuSessionTrack, SfuTrackResult, SfuTracksResponse } from '@/modules/group-calls/sfu-client.js';
 
 type Operation = keyof SfuProvider;
 
@@ -23,6 +23,10 @@ export class FakeSfu implements SfuProvider {
   readonly closes: { sessionId: string; mids: string[]; offer?: SessionDescription }[] = [];
   readonly failingTrackNames = new Set<string>();
   readonly failingCloseMids = new Set<string>();
+  readonly droppedSessions = new Set<string>();
+  closesFail = false;
+  private readonly active = new Map<string, Map<string, 'local' | 'remote'>>();
+  private readonly lateFailures = new Set<Operation>();
   private readonly failures = new Map<Operation, number>();
   private readonly gates = new Map<Operation, Promise<void>>();
   private readonly nextMid = new Map<string, number>();
@@ -56,6 +60,14 @@ export class FakeSfu implements SfuProvider {
     return this.closes.filter((close) => close.sessionId === sessionId && !close.offer).flatMap((close) => close.mids);
   }
 
+  failAfterApplying(operation: Operation): void {
+    this.lateFailures.add(operation);
+  }
+
+  activeMids(sessionId: string): string[] {
+    return [...(this.active.get(sessionId)?.keys() ?? [])];
+  }
+
   count(operation: Operation): number {
     return this.log.filter((entry) => entry === `sfu:${operation}`).length;
   }
@@ -69,21 +81,17 @@ export class FakeSfu implements SfuProvider {
   async addLocalTracks(sessionId: string, offer: SessionDescription, tracks: { mid: string; trackName: string }[]): Promise<SfuTracksResponse> {
     await this.enter('addLocalTracks');
     this.localRequests.push({ sessionId, offer, tracks });
-    return {
-      sessionDescription: SFU_ANSWER,
-      requiresImmediateRenegotiation: false,
-      tracks: tracks.map(({ mid, trackName }) => this.result(mid, trackName)),
-    };
+    const results = tracks.map(({ mid, trackName }) => this.result(mid, trackName));
+    this.activate(sessionId, results, 'local', 'addLocalTracks');
+    return { sessionDescription: SFU_ANSWER, requiresImmediateRenegotiation: false, tracks: results };
   }
 
   async addRemoteTracks(sessionId: string, tracks: RemoteTrackRequest[]): Promise<SfuTracksResponse> {
     await this.enter('addRemoteTracks');
     this.remoteRequests.push({ sessionId, tracks });
-    return {
-      sessionDescription: SFU_OFFER,
-      requiresImmediateRenegotiation: true,
-      tracks: tracks.map(({ trackName }) => this.result(this.allocateMid(sessionId), trackName)),
-    };
+    const results = tracks.map(({ trackName }) => this.result(this.allocateMid(sessionId), trackName));
+    this.activate(sessionId, results, 'remote', 'addRemoteTracks');
+    return { sessionDescription: SFU_OFFER, requiresImmediateRenegotiation: true, tracks: results };
   }
 
   async renegotiate(sessionId: string, answer: SessionDescription): Promise<void> {
@@ -100,16 +108,32 @@ export class FakeSfu implements SfuProvider {
   async closeTracks(sessionId: string, mids: string[], offer?: SessionDescription): Promise<SfuTracksResponse> {
     await this.enter('closeTracks');
     this.closes.push({ sessionId, mids: [...mids], ...(offer ? { offer } : {}) });
-    return {
-      ...(offer ? { sessionDescription: SFU_ANSWER } : {}),
-      requiresImmediateRenegotiation: false,
-      tracks: mids.map((mid) => (this.failingCloseMids.has(mid) ? { mid, errorCode: 'close_failed' } : { mid })),
-    };
+    const results = mids.map((mid) => (this.closesFail || this.failingCloseMids.has(mid) ? { mid, errorCode: 'close_failed' } : { mid }));
+    for (const result of results) {
+      if (!('errorCode' in result)) {
+        this.active.get(sessionId)?.delete(result.mid);
+      }
+    }
+    return { ...(offer ? { sessionDescription: SFU_ANSWER } : {}), requiresImmediateRenegotiation: false, tracks: results };
   }
 
-  async getSession(): Promise<{ mid: string; status: 'active' | 'inactive' | 'initializing'; location: 'local' | 'remote' }[]> {
+  async getSession(sessionId: string): Promise<SfuSessionTrack[]> {
     await this.enter('getSession');
-    return [];
+    const status = this.droppedSessions.has(sessionId) ? 'inactive' : 'active';
+    return [...(this.active.get(sessionId)?.entries() ?? [])].map(([mid, location]) => ({ mid, status, location }));
+  }
+
+  private activate(sessionId: string, results: SfuTrackResult[], location: 'local' | 'remote', operation: Operation): void {
+    const tracks = this.active.get(sessionId) ?? new Map<string, 'local' | 'remote'>();
+    this.active.set(sessionId, tracks);
+    for (const result of results) {
+      if (!result.errorCode) {
+        tracks.set(result.mid, location);
+      }
+    }
+    if (this.lateFailures.delete(operation)) {
+      throw new Error(`fake sfu ${operation} timed out after applying`);
+    }
   }
 
   private async enter(operation: Operation): Promise<void> {

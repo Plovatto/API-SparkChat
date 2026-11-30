@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
+import { expect, vi } from 'vitest';
 import type { TurnProvider } from '@/modules/calls/index.js';
+import { DIRECT_RETURN_DELAY_MS } from '@/modules/group-calls/group-call.types.js';
 import type { GroupCallStatePayload } from '@/modules/group-calls/index.js';
-import { startSocketHarness, waitForEvent, type TestClient } from './socket-harness.js';
+import { settle, startSocketHarness, waitForEvent, type TestClient } from './socket-harness.js';
 
 export type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
 
@@ -116,4 +118,56 @@ export async function meterAt(h: Harness, bytes: number, advanceMs = 61_000): Pr
 
 export async function liveRows(h: Harness, callId: string) {
   return h.groupCallRepository.activeParticipants(callId);
+}
+
+export async function directCall(options: { turn?: TurnProvider } = {}) {
+  const h = await setup(options.turn ? { turnProvider: options.turn } : {});
+  const alice = await member(h, 'Alice');
+  const bob = await member(h, 'Bobby');
+  const carol = await member(h, 'Carol');
+  const dave = await member(h, 'Daveo');
+  const roomId = await groupOf(h, alice, [bob, carol]);
+  const callId = await start(alice, roomId);
+  await join(bob, callId);
+  return { h, alice, bob, carol, dave, roomId, callId };
+}
+
+export async function sfuCall(options: { turn?: TurnProvider } = {}) {
+  const scenario = await directCall(options);
+  const state = await join(scenario.carol, scenario.callId);
+  expect(state.topology).toBe('sfu');
+  return scenario;
+}
+
+export async function leave(user: Member, callId: string): Promise<void> {
+  const left = waitForEvent(user.client, 'group-call:left');
+  user.client.emit('group-call:leave', { callId });
+  await left;
+  await settle();
+}
+
+export async function migrating(options: { turn?: TurnProvider } = {}) {
+  const scenario = await sfuCall(options);
+  await leave(scenario.carol, scenario.callId);
+  const state = stateWith(scenario.alice.client, (received) => received.topology === 'to-direct');
+  clock.now += DIRECT_RETURN_DELAY_MS;
+  await scenario.h.groupCallService.runMaintenance();
+  const epoch = (await state).epoch;
+  return { ...scenario, epoch };
+}
+
+export async function ready(h: Harness, user: Member, callId: string, topology: 'direct' | 'sfu'): Promise<void> {
+  const beat = vi.spyOn(h.groupCallRepository, 'touchHeartbeat');
+  user.client.emit('group-call:topology-ready', { callId, topology });
+  user.client.emit('group-call:heartbeat', { callId, device: user.device });
+  await vi.waitFor(() => expect(beat).toHaveBeenCalled());
+  beat.mockRestore();
+}
+
+export async function beat(h: Harness, user: Member, callId: string, relayed?: boolean): Promise<void> {
+  const touched = vi.spyOn(h.groupCallRepository, 'touchHeartbeat');
+  user.client.emit('group-call:heartbeat', { callId, device: user.device, ...(relayed === undefined ? {} : { relayed }) });
+  await vi.waitFor(() => expect(touched).toHaveBeenCalled());
+  touched.mockRestore();
+  await settle();
 }

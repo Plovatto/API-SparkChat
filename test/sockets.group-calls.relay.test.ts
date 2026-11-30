@@ -10,19 +10,25 @@ import { GroupKeyStore } from '@/modules/group-calls/group-call.key-store.js';
 import { MAX_KEY_ENVELOPE_LENGTH, MIGRATION_TIMEOUT_MS, DIRECT_RETURN_DELAY_MS } from '@/modules/group-calls/group-call.types.js';
 import { HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
-import { fakeTurn, type FakeTurn } from './support/fake-turn.js';
+import { fakeTurn } from './support/fake-turn.js';
 import {
+  beat,
   clock,
   closeScenario,
+  directCall,
   errorOf,
   groupOf,
   join,
+  leave,
   liveRows,
   media,
   member,
   meterAt,
+  migrating,
   newDevice,
+  ready,
   setup,
+  sfuCall,
   start,
   stateOf,
   stateWith,
@@ -42,42 +48,6 @@ interface IceResult {
 const ICE_COOLDOWN_MS = 10_000;
 
 afterEach(closeScenario);
-
-async function directCall(options: { turn?: FakeTurn } = {}) {
-  const h = await setup(options.turn ? { turnProvider: options.turn } : {});
-  const alice = await member(h, 'Alice');
-  const bob = await member(h, 'Bobby');
-  const carol = await member(h, 'Carol');
-  const dave = await member(h, 'Daveo');
-  const roomId = await groupOf(h, alice, [bob, carol]);
-  const callId = await start(alice, roomId);
-  await join(bob, callId);
-  return { h, alice, bob, carol, dave, roomId, callId };
-}
-
-async function sfuCall(options: { turn?: FakeTurn } = {}) {
-  const scenario = await directCall(options);
-  const state = await join(scenario.carol, scenario.callId);
-  expect(state.topology).toBe('sfu');
-  return scenario;
-}
-
-async function leave(user: Member, callId: string): Promise<void> {
-  const left = waitForEvent(user.client, 'group-call:left');
-  user.client.emit('group-call:leave', { callId });
-  await left;
-  await settle();
-}
-
-async function migrating(options: { turn?: FakeTurn } = {}) {
-  const scenario = await sfuCall(options);
-  await leave(scenario.carol, scenario.callId);
-  const state = stateWith(scenario.alice.client, (received) => received.topology === 'to-direct');
-  clock.now += DIRECT_RETURN_DELAY_MS;
-  await scenario.h.groupCallService.runMaintenance();
-  const epoch = (await state).epoch;
-  return { ...scenario, epoch };
-}
 
 async function epochOf(h: Harness, callId: string): Promise<number> {
   const call = await h.groupCallRepository.findById(callId);
@@ -102,22 +72,6 @@ function iceServers(client: TestClient, callId: string): Promise<IceResult> {
   const result = waitForEvent<IceResult>(client, 'group-call:ice-servers-result');
   client.emit('group-call:ice-servers', { callId });
   return result;
-}
-
-async function ready(h: Harness, user: Member, callId: string, topology: 'direct' | 'sfu'): Promise<void> {
-  const beat = vi.spyOn(h.groupCallRepository, 'touchHeartbeat');
-  user.client.emit('group-call:topology-ready', { callId, topology });
-  user.client.emit('group-call:heartbeat', { callId, device: user.device });
-  await vi.waitFor(() => expect(beat).toHaveBeenCalled());
-  beat.mockRestore();
-}
-
-async function beat(h: Harness, user: Member, callId: string, relayed?: boolean): Promise<void> {
-  const touched = vi.spyOn(h.groupCallRepository, 'touchHeartbeat');
-  user.client.emit('group-call:heartbeat', { callId, device: user.device, ...(relayed === undefined ? {} : { relayed }) });
-  await vi.waitFor(() => expect(touched).toHaveBeenCalled());
-  touched.mockRestore();
-  await settle();
 }
 
 async function goOffline(user: Member): Promise<void> {

@@ -51,15 +51,22 @@ const tracksResponseSchema = z
     }),
   );
 
-const sessionStateResponseSchema = z.object({
-  tracks: z.array(
-    z.object({
-      mid: z.string(),
-      status: z.enum(['active', 'inactive', 'initializing']),
-      location: z.enum(['local', 'remote']),
-    }),
-  ),
-});
+const trackLocationSchema = z.enum(['local', 'remote']);
+
+const sessionTrackSchema = z
+  .union([
+    z.object({ mid: z.string().min(1), status: z.enum(['active', 'initializing']), location: trackLocationSchema }),
+    z.object({ mid: z.string().optional(), status: z.literal('inactive'), location: trackLocationSchema.optional() }),
+  ])
+  .transform(({ mid = '', status, location }): SfuSessionTrack => ({ mid, status, ...(location ? { location } : {}) }));
+
+const sessionStateResponseSchema = z.object({ tracks: z.array(sessionTrackSchema) });
+
+export interface SfuSessionTrack {
+  mid: string;
+  status: 'active' | 'inactive' | 'initializing';
+  location?: 'local' | 'remote';
+}
 
 export interface SfuRidUpdate {
   mid: string;
@@ -78,7 +85,7 @@ export interface SfuProvider {
   renegotiate(sessionId: string, answer: SessionDescription): Promise<void>;
   updateRids(sessionId: string, tracks: SfuRidUpdate[]): Promise<SfuTrackResult[]>;
   closeTracks(sessionId: string, mids: string[], offer?: SessionDescription): Promise<SfuTracksResponse>;
-  getSession(sessionId: string): Promise<{ mid: string; status: 'active' | 'inactive' | 'initializing'; location: 'local' | 'remote' }[]>;
+  getSession(sessionId: string): Promise<SfuSessionTrack[]>;
 }
 
 export interface CloudflareSfuOptions {

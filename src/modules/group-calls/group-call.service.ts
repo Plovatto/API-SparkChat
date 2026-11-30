@@ -52,6 +52,7 @@ import {
   type GroupCallRecord,
   type GroupParticipantRecord,
   type GroupTopology,
+  type MaintainedCall,
   type NewParticipant,
   type ParticipantLease,
 } from './group-call.types.js';
@@ -450,6 +451,7 @@ export class GroupCallService {
         logger.error({ err, callId: call.id }, 'Group call maintenance failed');
       }
     }
+    await this.maintainMedia();
     for (const invite of await this.repository.expireInvites(this.nowIso())) {
       this.endRing(invite.callId, invite.inviteeId, 'missed');
       await this.announceInvite(invite.callId, invite.inviteeId, 'expired');
@@ -509,6 +511,48 @@ export class GroupCallService {
       await this.broadcastState(callId);
     }
     await this.enforceRelayLimits(callId, nowMs);
+  }
+
+  private async maintainMedia(): Promise<void> {
+    if (!this.media) {
+      return;
+    }
+    const liveCalls: MaintainedCall[] = [];
+    for (const call of await this.repository.findLive()) {
+      if (call.state === 'active') {
+        liveCalls.push({ call, participants: await this.repository.activeParticipants(call.id), live: (participant) => this.isLive(participant) });
+      }
+    }
+    const { expired, endCalls } = await this.media.runMaintenance(liveCalls, { serialize: (callId, task) => this.queue.run(callId, task) });
+    for (const participantId of expired) {
+      await this.guardedMaintenance(participantId, () => this.expireParticipant(participantId));
+    }
+    for (const { callId, reason } of endCalls) {
+      await this.guardedMaintenance(callId, () => this.queue.run(callId, () => this.endCall(callId, reason)));
+    }
+  }
+
+  private async expireParticipant(participantId: string): Promise<void> {
+    const found = await this.repository.findParticipant(participantId);
+    if (!found) {
+      return;
+    }
+    await this.queue.run(found.callId, async () => {
+      const call = await this.repository.findById(found.callId);
+      const participant = await this.repository.findParticipant(participantId);
+      const lease = participant ? leaseOf(participant) : null;
+      if (call?.state === 'active' && participant?.leftAt === null && (!lease || lease.expiresAtMs <= this.now())) {
+        await this.removeParticipant(call, participant, 'lease-expired');
+      }
+    });
+  }
+
+  private async guardedMaintenance(target: string, task: () => Promise<void>): Promise<void> {
+    try {
+      await task();
+    } catch (err) {
+      logger.error({ err, target }, 'Group call media maintenance failed');
+    }
   }
 
   private async enforceRelayLimits(callId: string, nowMs: number): Promise<void> {
@@ -1161,6 +1205,10 @@ export class GroupCallService {
 
   private lastBeatOf(participant: GroupParticipantRecord): number {
     return this.beats.get(participant.id) ?? Date.parse(participant.lastHeartbeatAt);
+  }
+
+  private isLive(participant: GroupParticipantRecord): boolean {
+    return this.now() - this.lastBeatOf(participant) < GROUP_HEARTBEAT_LIVENESS_MS;
   }
 
   private endRing(callId: string, userId: string, reason: RingEndReason, exceptSocketId?: string): void {

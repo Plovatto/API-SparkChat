@@ -93,6 +93,24 @@ export interface SfuPull {
   publisherTrackName: string;
 }
 
+export interface CountedPull {
+  track: SfuTrackRecord;
+  sourceClosing: boolean;
+}
+
+export interface MaintainedCall {
+  call: GroupCallRecord;
+  participants: GroupParticipantRecord[];
+  live: (participant: GroupParticipantRecord) => boolean;
+}
+
+export interface MediaMaintenanceResult {
+  expired: string[];
+  endCalls: { callId: string; reason: GroupCallEndReason }[];
+}
+
+export type CallSerializer = <T>(callId: string, task: () => Promise<T>) => Promise<T>;
+
 export interface SfuActor {
   userId: string;
   authSessionId: string;
@@ -132,4 +150,5 @@ export interface GroupCallMediaControl {
   grantLeases(callId: string, holders: LeaseHolder[], activeCount: number, purpose: AdmissionPurpose): Promise<LeaseGrantResult>;
   closeParticipant(participant: GroupParticipantRecord, options: { tail: boolean }): Promise<void>;
   closeCall(callId: string): Promise<void>;
+  runMaintenance(liveCalls: MaintainedCall[], options?: { serialize?: CallSerializer }): Promise<MediaMaintenanceResult>;
 }

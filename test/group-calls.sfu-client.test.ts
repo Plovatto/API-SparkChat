@@ -193,6 +193,21 @@ describe('cloudflare sfu provider', () => {
     expect(calls[0]?.body).toBeUndefined();
   });
 
+  it('reads a closed or empty session as nothing active and refuses an active track without mid', async () => {
+    const { sfu, respond } = setup();
+    respond({ tracks: [], dataChannels: [] });
+    expect(await sfu.getSession('s1')).toEqual([]);
+    respond({ tracks: [{ status: 'inactive', trackName: 't1' }, { mid: '1', status: 'inactive', location: 'remote' }] });
+    expect(await sfu.getSession('s1')).toEqual([
+      { mid: '', status: 'inactive' },
+      { mid: '1', status: 'inactive', location: 'remote' },
+    ]);
+    respond({ tracks: [{ status: 'active', location: 'local' }] });
+    await expect(sfu.getSession('s1')).rejects.toThrow();
+    respond({ tracks: [{ mid: '0', status: 'initializing' }] });
+    await expect(sfu.getSession('s1')).rejects.toThrow();
+  });
+
   it('returns per-track error codes and throws on a top-level error', async () => {
     const { sfu, respond } = setup();
     respond({ tracks: [{ mid: '0', errorCode: 'x' }], requiresImmediateRenegotiation: false });
