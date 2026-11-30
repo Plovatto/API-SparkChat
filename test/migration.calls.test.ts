@@ -1,40 +1,13 @@
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { migrate } from 'drizzle-orm/libsql/migrator';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as schema from '@/database/schema.js';
+import { MIGRATIONS, migrationsBefore, removeMigrationCopies, rows } from './support/migrations.js';
 
-const MIGRATIONS = path.resolve(import.meta.dirname, '../drizzle');
 const TAG = '0024_calls';
 
-let workDir: string | null = null;
-
-afterEach(async () => {
-  if (workDir) {
-    await rm(workDir, { recursive: true, force: true });
-    workDir = null;
-  }
-});
-
-async function migrationsBefore(tag: string): Promise<string> {
-  workDir = await mkdtemp(path.join(tmpdir(), 'sparkchat-migrations-'));
-  await cp(MIGRATIONS, workDir, { recursive: true });
-  const journalPath = path.join(workDir, 'meta', '_journal.json');
-  const journal = JSON.parse(await readFile(journalPath, 'utf8')) as { entries: { tag: string }[] };
-  const index = journal.entries.findIndex((entry) => entry.tag === tag);
-  expect(index).toBeGreaterThan(0);
-  journal.entries = journal.entries.slice(0, index);
-  await writeFile(journalPath, JSON.stringify(journal));
-  return workDir;
-}
-
-async function rows(client: ReturnType<typeof createClient>, sql: string): Promise<unknown[][]> {
-  const result = await client.execute(sql);
-  return result.rows.map((row) => Array.from(row));
-}
+afterEach(removeMigrationCopies);
 
 describe(`migration ${TAG}`, () => {
   it('adds the calls tables without touching existing data', async () => {

@@ -281,6 +281,13 @@
       "when": 1796055930297,
       "tag": "0039_realtime_commitments",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1796062024053,
+      "tag": "0040_slim_ma_gnuci",
+      "breakpoints": true
     }
   ]
 }
