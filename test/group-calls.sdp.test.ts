@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_SDP_LENGTH, type SfuTrackKind } from '@/modules/group-calls/group-call.types.js';
 import { assertAnswer, assertOffer, assertPublishOffer, assertSessionDescription } from '@/modules/group-calls/sfu-sdp.js';
-import { chromeEightPersonOffer, offerOf, SSRC_AUDIO_LEVEL, type SectionOptions } from './support/sdp-fixture.js';
+import { chromeEightPersonOffer, firefoxEightPersonOffer, offerOf, safariEightPersonOffer, SSRC_AUDIO_LEVEL, type SectionOptions } from './support/sdp-fixture.js';
 
 const INVALID = { code: 'groupCall.invalidSdp' };
 
@@ -24,6 +24,26 @@ describe('sfu session descriptions', () => {
     expect(() => assertSessionDescription({ type: 'offer', sdp: 'v=0' + 'a'.repeat(MAX_SDP_LENGTH) }, 'offer')).toThrow(expect.objectContaining(INVALID));
     expect(() => assertSessionDescription({ type: 'offer', sdp: 'o=- 1 2 IN IP4 0.0.0.0\r\nv=0' }, 'offer')).toThrow(expect.objectContaining(INVALID));
     expect(() => assertSessionDescription({ type: 'offer', sdp: 'v=0\r\na=mid:0\u0000' }, 'offer')).toThrow(expect.objectContaining(INVALID));
+  });
+
+  it.each([
+    ['a non-ASCII letter', 'v=0\r\ns=café\r\n'],
+    ['a tab', 'v=0\r\ns=-\r\na=mid:0\t\r\n'],
+    ['a vertical tab', 'v=0\r\na=mid:\u000b0\r\n'],
+    ['a DEL character', 'v=0\r\na=mid:0\u007f\r\n'],
+    ['an emoji', 'v=0\r\ns=😀\r\n'],
+    ['a trailing space', 'v=0\r\na=mid:0 \r\n'],
+    ['a leading space', 'v=0\r\n a=mid:0\r\n'],
+    ['a trailing space on the last line', 'v=0\r\na=mid:0 '],
+    ['a trailing space before a bare line feed', 'v=0 \na=mid:0\n'],
+    ['a leading space after a bare line feed', 'v=0\n a=mid:0\n'],
+  ])('rejects %s', (_label, sdp) => {
+    expect(() => assertSessionDescription({ type: 'offer', sdp }, 'offer')).toThrow(expect.objectContaining(INVALID));
+    expect(() => assertAnswer({ type: 'answer', sdp })).toThrow(expect.objectContaining(INVALID));
+  });
+
+  it('keeps spaces inside a line and bare line feeds', () => {
+    expect(() => assertSessionDescription({ type: 'offer', sdp: 'v=0\na=msid-semantic: WMS stream\na=group:BUNDLE 0 1\n' }, 'offer')).not.toThrow();
   });
 
   it('accepts an sdp of exactly the maximum length', () => {
@@ -106,6 +126,15 @@ describe('sfu publish offers', () => {
   it('accepts the realistic offer of an 8-person call from a browser', () => {
     const offer = chromeEightPersonOffer();
     expect(offer.sdp.length).toBeGreaterThan(32 * 1024);
+    expect(offer.sdp.length).toBeLessThanOrEqual(MAX_SDP_LENGTH);
+    expect(() => assertPublishOffer(offer, [audio, camera, screen])).not.toThrow();
+  });
+
+  it.each([
+    ['Safari', safariEightPersonOffer],
+    ['Firefox', firefoxEightPersonOffer],
+  ])('accepts the realistic offer of an 8-person call from %s', (_browser, offerFor) => {
+    const offer = offerFor();
     expect(offer.sdp.length).toBeLessThanOrEqual(MAX_SDP_LENGTH);
     expect(() => assertPublishOffer(offer, [audio, camera, screen])).not.toThrow();
   });

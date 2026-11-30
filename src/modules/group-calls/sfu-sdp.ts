@@ -36,8 +36,9 @@ export function assertSessionDescription(value: SessionDescription, type: 'offer
     typeof value.sdp !== 'string' ||
     value.sdp.length > MAX_SDP_LENGTH ||
     !value.sdp.startsWith('v=0') ||
-    value.sdp.includes('\u0000') ||
-    /\r(?!\n)/.test(value.sdp)
+    /[^\x20-\x7e\r\n]/.test(value.sdp) ||
+    /\r(?!\n)/.test(value.sdp) ||
+    /(?:^|\n) | (?:\r?\n|$)/.test(value.sdp)
   ) {
     invalidSdp();
   }
