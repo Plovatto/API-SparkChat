@@ -4,7 +4,7 @@ import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
 import type { CallBudget } from '../calls/index.js';
 import type { QuotaLevel } from '../realtime-quota/index.js';
-import { leaseInForce, leaseOf, type GroupCallRepository } from './group-call.repository.js';
+import { leaseInForce, type GroupCallRepository } from './group-call.repository.js';
 import {
   CAMERA_RIDS,
   MAX_LAYER_UPDATES_PER_REQUEST,
@@ -52,6 +52,7 @@ export const SFU_RETRY_BACKOFF_BASE_MS = 2000;
 export const SFU_RETRY_BACKOFF_MAX_MS = 60_000;
 const ORPHAN_TRACK_NAME = 'orphan';
 const CLOSE_RETRY_PREFIX = 'close:';
+const RIDS_RETRY_PREFIX = 'rids:';
 const VIDEO_KINDS = new Set<SfuTrackKind>(['camera', 'screen']);
 const NO_COVERAGE: LeaseCoverage = { audio: 0, video: 0 };
 
@@ -344,8 +345,8 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     const { level } = await this.budget.snapshot();
     const coverage = coverageFor(participants.length, level);
     for (const participant of participants) {
-      const current = leaseOf(participant);
-      if (!current || current.expiresAtMs <= this.now()) {
+      const current = leaseInForce(participant, this.now());
+      if (!current) {
         continue;
       }
       const plan = planLease(current, coverage, 'join', this.now());
@@ -384,7 +385,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     const retried = new Set<string>();
     for (const session of await this.repository.overdueSessions(this.now())) {
       retried.add(session.id);
-      await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`,'Failed to retry an sfu close', () =>
+      await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`, 'Failed to retry an sfu close', () =>
         this.queue.run(session.participantId, () => this.retrySession(session.id)),
       );
     }
@@ -524,7 +525,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       return tracks.length;
     }
     if ((await this.repository.openTracks(session.id)).length === 0) {
-      await this.repository.markSessionClosed(session.id, this.now());
+      await this.markSessionClosed(session.id);
     }
     return tracks.length;
   }
@@ -564,17 +565,39 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         }
       });
     }
-    for (const participant of expiring) {
-      result.expired.push(participant.id);
-      await this.guarded('Failed to close the media of an expired participant', () => this.closeParticipant(participant, { tail: false }));
+    const hardStop = !videoAllowed((await this.budget.snapshot()).level);
+    if (hardStop) {
+      await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
+    }
+    for (const { id: participantId } of expiring) {
+      await this.guarded('Failed to close the media of an expired participant', async () => {
+        if (await this.queue.run(participantId, () => this.closeExpired(participantId))) {
+          result.expired.push(participantId);
+        }
+      });
     }
     for (const participantId of kept) {
       await this.guarded('Failed to close pulls beyond the lease', () => this.queue.run(participantId, () => this.closeExcessPulls(participantId)));
     }
     await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
     await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
-    await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
+    if (!hardStop) {
+      await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
+    }
     return result;
+  }
+
+  private async closeExpired(participantId: string): Promise<boolean> {
+    const participant = await this.repository.findParticipant(participantId);
+    if (!participant || participant.leftAt !== null || leaseInForce(participant, this.now())) {
+      return false;
+    }
+    try {
+      await this.closeSessionsOf(participantId);
+    } catch (err) {
+      logger.error({ err, participantId }, 'Failed to close the media of an expired participant');
+    }
+    return true;
   }
 
   private async leaseStep({ call: listed, live }: MaintainedCall): Promise<{ expired: GroupParticipantRecord[]; kept: string[]; end: boolean }> {
@@ -705,7 +728,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     if ((await this.repository.openTracks(sessionId)).length > 0) {
       return false;
     }
-    await this.repository.markSessionClosed(sessionId, this.now());
+    await this.markSessionClosed(sessionId);
     return true;
   }
 
@@ -774,7 +797,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       ({ track }) => track.kind === 'camera' && track.rid === CAMERA_RIDS.high && track.closeRequestedAt === null,
     );
     for (const [sessionId, group] of bySession(pulls.map((pull) => ({ ...pull, sessionId: pull.track.sessionId })))) {
-      await this.withBackoff(`rids:${sessionId}`, 'Failed to move sfu camera pulls to the low layer', async () => {
+      await this.withBackoff(`${RIDS_RETRY_PREFIX}${sessionId}`, 'Failed to move sfu camera pulls to the low layer', async () => {
         const results = await this.sfu.updateRids(
           sessionId,
           group.map((pull) => ({ mid: pull.track.mid, sessionId: pull.publisherSessionId, trackName: pull.publisherTrackName, preferredRid: CAMERA_RIDS.low })),
@@ -787,6 +810,11 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         return lowered.length === group.length;
       });
     }
+  }
+
+  private async markSessionClosed(sessionId: string): Promise<void> {
+    await this.repository.markSessionClosed(sessionId, this.now());
+    this.backoff.delete(`${RIDS_RETRY_PREFIX}${sessionId}`);
   }
 
   private async closeEverySession(): Promise<void> {

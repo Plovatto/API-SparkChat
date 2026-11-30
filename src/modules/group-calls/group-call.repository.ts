@@ -479,6 +479,22 @@ export class GroupCallRepository implements SfuUsageSource {
     return row ? toParticipantRecord(row) : null;
   }
 
+  async requestCloseOf(participantId: string, nowMs: number): Promise<void> {
+    const unclosed = this.db
+      .select({ id: groupCallSfuSessions.id })
+      .from(groupCallSfuSessions)
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt)));
+    const tracks = this.db
+      .update(groupCallTracks)
+      .set({ closeRequestedAt: nowMs })
+      .where(and(inArray(groupCallTracks.sessionId, unclosed), isNull(groupCallTracks.closedAt), isNull(groupCallTracks.closeRequestedAt)));
+    const sessions = this.db
+      .update(groupCallSfuSessions)
+      .set({ closeRequestedAt: nowMs })
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt)));
+    await this.db.batch([tracks, sessions]);
+  }
+
   async reopenForClose(sessionId: string, nowMs: number): Promise<void> {
     await this.db
       .update(groupCallSfuSessions)

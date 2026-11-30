@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { realtimeCommitments } from '@/database/schema.js';
 import { ANALYTICS_LAG_MS } from '@/modules/calls/index.js';
 import { leaseOf } from '@/modules/group-calls/group-call.repository.js';
-import { ALONE_TIMEOUT_MS, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
+import { ALONE_TIMEOUT_MS, type CallSerializer, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
 import {
   commitmentBytes,
   coverageFor,
@@ -455,6 +455,39 @@ describe('group call maintenance under a slow or failing sfu', () => {
 
     expect((await commitmentsOf(s, 'alice')).map((row) => row.bytes)).toEqual([leaseBytes({ audio: 1, video: 0 }, SFU_LEASE_MS), leaseBytes({ audio: 0, video: 1 }, SFU_LEASE_MS)]);
   });
+
+  it('does not close a participant whose lease a join granted again after the lease step', async () => {
+    const s = await setup();
+    const carol = await s.publish('carol', ['audio']);
+    await s.lease('carol', coverageFor(3, 'normal'), s.clock.now - 1);
+    const call = (await s.repository.findById(CALL))!;
+    const serialize: CallSerializer = async (_callId, task) => {
+      const outcome = await task();
+      await s.lease('carol');
+      return outcome;
+    };
+
+    const result = await s.media.runMaintenance([{ call, participants: await s.repository.activeParticipants(CALL), live: () => true }], { serialize });
+
+    expect(result.expired).toEqual([]);
+    expect(s.sfu.forceClosed(carol)).toEqual([]);
+    expect(await s.sessionRow(carol)).toMatchObject({ closeRequestedAt: null, closedAt: null });
+  });
+
+  it('runs the hard stop before retries that are stuck on the sfu', async () => {
+    const s = await setup();
+    const { bob } = await withPublishers(s);
+    s.sfu.failAfterApplying('addRemoteTracks');
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.sfuFailed' });
+    await s.meterAt(910 * GB);
+    const release = s.sfu.hold('getSession');
+
+    const running = sweep(s);
+    await vi.waitFor(() => expect(s.sfu.forceClosed(bob)).toEqual(['0', '1']));
+
+    release();
+    expect((await running).endCalls).toEqual([{ callId: CALL, reason: 'quota-exhausted' }]);
+  });
 });
 
 async function sessionFor(h: Harness, callId: string, userId: string): Promise<string> {
@@ -495,7 +528,30 @@ describe('group call maintenance in the service', () => {
     expect(await left).toEqual({ callId, reason: 'lease-expired' });
     expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id]);
     expect(await epochOf(h, callId)).toBe(epoch + 1);
-    expect(media(h).closedParticipants.filter((closed) => closed.userId === carol.id)).toEqual([expect.objectContaining({ tail: false })]);
+    expect(media(h).closedParticipants.filter((closed) => closed.userId === carol.id)).toEqual([]);
+  });
+
+  it('marks the sessions of an expired participant for close even when the maintenance close failed early', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    const session = await sessionFor(h, callId, carol.id);
+    clock.now += 200_000;
+    await beat(h, alice, callId);
+    await beat(h, bob, callId);
+    clock.now += 40_000;
+    await h.groupCallService.runMaintenance();
+    clock.now += 60_000;
+    vi.spyOn(h.groupCallRepository, 'unclosedSessionsOf').mockRejectedValueOnce(new Error('db hiccup'));
+
+    await h.groupCallService.runMaintenance();
+
+    expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(carol.id);
+    expect(await h.groupCallRepository.findSession(session)).toMatchObject({ closeRequestedAt: clock.now, closedAt: null });
+    expect((await h.groupCallRepository.openTracks(session)).map((track) => track.closeRequestedAt)).toEqual([clock.now]);
+    expect(await h.groupCallRepository.hasOverdueCloses(clock.now)).toBe(true);
+    clock.now += SFU_RETRY_BACKOFF_MAX_MS;
+    await h.groupCallService.runMaintenance();
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    expect((await h.groupCallRepository.findSession(session))?.closedAt).toBe(clock.now);
   });
 
   it('keeps a reported participant whose lease is in force again or whose call is back on direct', async () => {

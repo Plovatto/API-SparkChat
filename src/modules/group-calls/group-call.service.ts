@@ -559,6 +559,7 @@ export class GroupCallService {
       const call = await this.repository.findById(found.callId);
       const participant = await this.repository.findParticipant(participantId);
       if (call?.state === 'active' && SFU_TOPOLOGIES.has(call.topology) && participant?.leftAt === null && !leaseInForce(participant, this.now())) {
+        await this.repository.requestCloseOf(participant.id, this.now());
         await this.removeParticipant(call, participant, 'lease-expired', { closeMedia: false });
       }
     });
