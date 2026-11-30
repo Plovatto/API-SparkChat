@@ -7,6 +7,7 @@ const LOW_VIDEO_BYTES = FREE_ALLOWANCE_BYTES * 0.6;
 const WINDOW_BEFORE_TODAY_MS = 30 * 86_400_000;
 
 export type QuotaLevel = 'normal' | 'low-video' | 'audio-only' | 'no-new-calls' | 'exhausted';
+export type CommitmentKind = 'turn' | 'sfu';
 
 export function quotaLevel(usedBytes: number): QuotaLevel {
   if (usedBytes >= HARD_STOP_BYTES) {

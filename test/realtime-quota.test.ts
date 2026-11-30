@@ -3,6 +3,7 @@ import {
   createCloudflareUsageMeter,
   FREE_ALLOWANCE_BYTES,
   HARD_STOP_BYTES,
+  MAX_LIVE_COMMITMENTS,
   MAX_LIVE_COMMITMENTS_PER_USER,
   quotaLevel,
   RealtimeCommitmentRepository,
@@ -10,13 +11,13 @@ import {
   type UsageMeter,
 } from '@/modules/realtime-quota/index.js';
 import { createTestDb } from './support/create-test-db.js';
+import { measuring } from './support/usage-meter.js';
 
 const NOW = Date.parse('2026-11-30T12:00:00.000Z');
 const HOUR_MS = 3_600_000;
 const GB = 1_000_000_000;
 const USER = 'user-a';
 
-const measuring = (bytes: number): UsageMeter => ({ measuredBytes: () => Promise.resolve(bytes) });
 const broken: UsageMeter = { measuredBytes: () => Promise.reject(new Error('down')) };
 
 async function setup(options: { meter?: UsageMeter; now?: () => number } = { meter: measuring(0) }) {
@@ -97,6 +98,19 @@ describe('commitments', () => {
     expect(await quota.commit(USER, GB, HOUR_MS)).not.toBeNull();
   });
 
+  it('caps sfu commitments separately from turn', async () => {
+    const { quota } = await setup();
+    expect(MAX_LIVE_COMMITMENTS).toEqual({ turn: 6, sfu: 16 });
+    for (let index = 0; index < 6; index += 1) {
+      expect(await quota.commit(USER, GB, HOUR_MS)).not.toBeNull();
+    }
+    expect(await quota.commit(USER, GB, HOUR_MS)).toBeNull();
+    for (let index = 0; index < 16; index += 1) {
+      expect(await quota.commit(USER, GB, HOUR_MS, 'sfu')).not.toBeNull();
+    }
+    expect(await quota.commit(USER, GB, HOUR_MS, 'sfu')).toBeNull();
+  });
+
   it('frees a released commitment', async () => {
     const { quota } = await setup();
     const id = await quota.commit(USER, 5 * GB, HOUR_MS);
@@ -121,6 +135,44 @@ describe('commitments', () => {
     const quota = new RealtimeQuota(repository, { now: () => NOW, meter: measuring(0) });
     await expect(quota.commit(USER, GB, HOUR_MS)).rejects.toThrow('boom');
     expect(await quota.commit(USER, GB, HOUR_MS)).not.toBeNull();
+  });
+});
+
+describe('recorded overrun', () => {
+  it('records overrun bytes even past the hard stop and counts them', async () => {
+    const { quota } = await setup({ meter: measuring(899 * GB) });
+    await quota.record(USER, 5 * GB, HOUR_MS, 'sfu');
+    expect((await quota.snapshot()).committedBytes).toBe(5 * GB);
+    expect(await quota.commit(USER, 1, HOUR_MS, 'sfu')).toBeNull();
+  });
+
+  it('records past the live cap and without a working meter', async () => {
+    const { quota } = await setup({ meter: broken });
+    for (let index = 0; index <= MAX_LIVE_COMMITMENTS.sfu; index += 1) {
+      await quota.record(USER, GB, HOUR_MS, 'sfu');
+    }
+    expect((await quota.snapshot()).committedBytes).toBe((MAX_LIVE_COMMITMENTS.sfu + 1) * GB);
+  });
+
+  it('is seen by a commitment requested at the same time', async () => {
+    const { quota } = await setup({ meter: measuring(890 * GB) });
+    const [, committed] = await Promise.all([quota.record(USER, 8 * GB, HOUR_MS, 'sfu'), quota.commit(USER, 8 * GB, HOUR_MS, 'sfu')]);
+    expect(committed).toBeNull();
+  });
+
+  it.each([Number.NaN, -1, 0, 1.5, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])('throws on an invalid record of %s', async (bytes) => {
+    const { quota } = await setup();
+    await expect(quota.record(USER, bytes, HOUR_MS, 'sfu')).rejects.toThrow('Invalid');
+    expect((await quota.snapshot()).committedBytes).toBe(0);
+  });
+
+  it('keeps working after a storage failure', async () => {
+    const repository = new RealtimeCommitmentRepository(await createTestDb());
+    vi.spyOn(repository, 'add').mockRejectedValueOnce(new Error('boom'));
+    const quota = new RealtimeQuota(repository, { now: () => NOW, meter: measuring(0) });
+    await expect(quota.record(USER, GB, HOUR_MS, 'sfu')).rejects.toThrow('boom');
+    await quota.record(USER, GB, HOUR_MS, 'sfu');
+    expect((await quota.snapshot()).committedBytes).toBe(GB);
   });
 });
 

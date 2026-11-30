@@ -5,7 +5,7 @@ import { emitToUser, joinUserSocketsToRoom, listUserSockets, userRoom } from '..
 import { INITIAL_MESSAGES_LIMIT, systemEvent, type MessageService } from '../messages/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
 import { ASSISTANT_USER_ID } from '../users/index.js';
-import { monthKey, type CallBudget } from './call-budget.js';
+import { exceedsUserLimits, userLimitWindows, type CallBudget } from './call-budget.js';
 import type { CallMediaState, CallServerToClientEvents, CallStatePayload } from './call.events.js';
 import { CallDeclineTokens } from './call-decline-token.js';
 import type { CallRateLimiter } from './call.rate-limiter.js';
@@ -34,9 +34,6 @@ import { STUN_ONLY_SERVERS, type TurnCredential, type TurnProvider } from './tur
 
 const SWEEP_INTERVAL_MS = 2000;
 const REVOKE_SWEEP_BATCH = 50;
-const MONTHLY_RELAY_SECONDS_PER_USER = 20 * 60 * 60;
-const DAILY_RELAY_SECONDS_PER_USER = 6 * 60 * 60;
-const DAY_MS = 24 * 60 * 60 * 1000;
 const SIGNAL_STALE_MS = 15_000;
 const ABANDONED_CALL_MS = 20_000;
 
@@ -913,15 +910,12 @@ export class CallService {
   }
 
   private async userRelayExhausted(userId: string): Promise<boolean> {
-    const current = this.now();
-    const monthStart = `${monthKey(current)}-01T00:00:00.000Z`;
-    const nowIso = new Date(current).toISOString();
-    const dayStart = new Date(current - DAY_MS).toISOString();
+    const { monthStartIso, dayStartIso, nowIso } = userLimitWindows(this.now());
     const [monthSeconds, daySeconds] = await Promise.all([
-      this.repository.relaySecondsForUser(userId, monthStart, nowIso),
-      this.repository.relaySecondsForUser(userId, dayStart, nowIso),
+      this.repository.relaySecondsForUser(userId, monthStartIso, nowIso),
+      this.repository.relaySecondsForUser(userId, dayStartIso, nowIso),
     ]);
-    return monthSeconds >= MONTHLY_RELAY_SECONDS_PER_USER || daySeconds >= DAILY_RELAY_SECONDS_PER_USER;
+    return exceedsUserLimits(monthSeconds, daySeconds);
   }
 
   private requireBoundSocket(call: CallRecord, role: CallRole, socketId: string): void {
