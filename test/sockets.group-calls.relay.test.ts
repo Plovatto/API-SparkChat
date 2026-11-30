@@ -4,8 +4,9 @@ import { listSocketEvents } from '@/docs/socket-registry.js';
 import { groupCallParticipants } from '@/database/schema.js';
 import { MONTHLY_MEDIA_SECONDS_PER_USER, DAILY_MEDIA_SECONDS_PER_USER } from '@/modules/calls/call-budget.js';
 import { SIGNAL_QUEUE_TTL_MS, SIGNAL_STALE_MS } from '@/modules/calls/call.signal-queue.js';
-import { MAX_ENVELOPE_LENGTH } from '@/modules/calls/call.types.js';
+import { MAX_CALL_DURATION_MS, MAX_ENVELOPE_LENGTH } from '@/modules/calls/call.types.js';
 import { STUN_ONLY_SERVERS } from '@/modules/calls/turn-credentials.js';
+import { GroupKeyStore } from '@/modules/group-calls/group-call.key-store.js';
 import { MAX_KEY_ENVELOPE_LENGTH, MIGRATION_TIMEOUT_MS, DIRECT_RETURN_DELAY_MS } from '@/modules/group-calls/group-call.types.js';
 import { HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
@@ -117,6 +118,29 @@ async function beat(h: Harness, user: Member, callId: string, relayed?: boolean)
   await vi.waitFor(() => expect(touched).toHaveBeenCalled());
   touched.mockRestore();
   await settle();
+}
+
+async function goOffline(user: Member): Promise<void> {
+  user.client.disconnect();
+  await settle();
+}
+
+async function sendKey(sender: Member, callId: string, epoch: number, recipients: Member[], envelope: string): Promise<void> {
+  const stored = vi.spyOn(GroupKeyStore.prototype, 'remember');
+  sender.client.emit('group-call:keys', { callId, epoch, envelopes: recipients.map((recipient) => ({ to: recipient.id, envelope })) });
+  await vi.waitFor(() => expect(stored).toHaveBeenCalledTimes(recipients.length));
+  stored.mockRestore();
+  await settle();
+}
+
+async function returnBy(h: Harness, user: Member, device: string = user.device) {
+  const client = await tab(h, user);
+  const keys = collectEvents(client, 'group-call:keys');
+  const signals = collectEvents(client, 'group-call:signal');
+  const state = waitForEvent(client, 'group-call:state');
+  client.emit('group-call:sync', { device });
+  await state;
+  return { client, keys, signals };
 }
 
 describe('group call direct signalling', () => {
@@ -335,6 +359,211 @@ describe('group call key relay', () => {
     await settle();
     expect(onBob).toHaveLength(0);
     expect(onCarol).toHaveLength(0);
+  });
+});
+
+describe('group call key replay', () => {
+  it('replays the latest envelope of each sender when the same device resumes by sync', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await goOffline(bob);
+    await sendKey(alice, callId, epoch, [bob], 'old');
+    await sendKey(alice, callId, epoch, [bob], 'new');
+    await sendKey(carol, callId, epoch, [bob], 'from-carol');
+    const onAlice = collectEvents(alice.client, 'group-call:keys');
+
+    const expected = [
+      { callId, epoch, from: alice.id, envelope: 'new' },
+      { callId, epoch, from: carol.id, envelope: 'from-carol' },
+    ];
+    const returned = await returnBy(h, bob);
+    expect(returned.keys).toEqual(expected);
+
+    returned.client.disconnect();
+    await settle();
+    expect((await returnBy(h, bob)).keys).toEqual(expected);
+    expect(onAlice).toHaveLength(0);
+  });
+
+  it('replays an envelope sent just before the socket dropped when a heartbeat resumes', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await sendKey(alice, callId, epoch, [bob], 'delivered');
+    await goOffline(bob);
+
+    const returned = await tab(h, bob);
+    const replayed = waitForEvent(returned, 'group-call:keys');
+    returned.emit('group-call:heartbeat', { callId, device: bob.device });
+    expect(await replayed).toEqual({ callId, epoch, from: alice.id, envelope: 'delivered' });
+  });
+
+  it('replays to a recovered bound socket that asks for a sync', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await sendKey(alice, callId, epoch, [bob], 'again');
+    const replayed = waitForEvent(bob.client, 'group-call:keys');
+    bob.client.emit('group-call:sync', { device: bob.device });
+    expect(await replayed).toEqual({ callId, epoch, from: alice.id, envelope: 'again' });
+  });
+
+  it('replays nothing to a device that does not own the participation', async () => {
+    const { h, alice, bob, dave, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await goOffline(bob);
+    await sendKey(alice, callId, epoch, [bob], 'secret');
+
+    expect((await returnBy(h, bob, newDevice())).keys).toEqual([]);
+    expect((await returnBy(h, dave)).keys).toEqual([]);
+  });
+
+  it('stores nothing from a refused message', async () => {
+    const { h, alice, bob, dave, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await goOffline(bob);
+    const envelopes = [
+      { to: bob.id, envelope: 'k' },
+      { to: dave.id, envelope: 'k' },
+    ];
+    expect((await errorOf(alice.client, 'group-call:keys', { callId, epoch, envelopes })).code).toBe('groupCall.notParticipant');
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes when a join bumps the epoch', async () => {
+    const { h, alice, bob, dave, roomId, callId } = await sfuCall();
+    await goOffline(bob);
+    await sendKey(alice, callId, await epochOf(h, callId), [bob], 'k');
+    await h.joinGroup(roomId, dave.id);
+    await join(dave, callId);
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('never replays an envelope of an earlier epoch', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    await goOffline(bob);
+    await sendKey(alice, callId, await epochOf(h, callId), [bob], 'k');
+    await h.groupCallRepository.bumpEpoch(callId);
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes when a participant leaves', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    await goOffline(bob);
+    await sendKey(alice, callId, await epochOf(h, callId), [bob], 'k');
+    await leave(carol, callId);
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes when a participant is removed from the room', async () => {
+    const { h, alice, bob, carol, roomId, callId } = await sfuCall();
+    await goOffline(bob);
+    await sendKey(carol, callId, await epochOf(h, callId), [bob], 'k');
+    await h.roomService.removeMember(roomId, alice.id, carol.id);
+    await h.groupCallService.onRoomMemberRemoved(roomId, carol.id);
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('replays nothing to or from a removed member before the removal hook runs', async () => {
+    const { h, alice, bob, carol, roomId, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    await goOffline(bob);
+    await goOffline(carol);
+    await sendKey(alice, callId, epoch, [bob, carol], 'from-alice');
+    const bobBack = await returnBy(h, bob);
+    expect(bobBack.keys).toHaveLength(1);
+    bobBack.client.disconnect();
+    await settle();
+
+    await h.roomService.removeMember(roomId, alice.id, bob.id);
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+
+    const carolBack = await returnBy(h, carol);
+    expect(carolBack.keys).toHaveLength(1);
+    carolBack.client.disconnect();
+    await settle();
+    await h.roomService.leaveGroup(roomId, alice.id);
+    expect((await returnBy(h, carol)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes when a device takes the participation over', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    await goOffline(bob);
+    await sendKey(alice, callId, await epochOf(h, callId), [bob], 'k');
+    const other = await tab(h, bob);
+    const onOther = collectEvents(other, 'group-call:keys');
+    const device = newDevice();
+    await join(bob, callId, other, device);
+    other.disconnect();
+    await settle();
+    expect((await returnBy(h, bob, device)).keys).toEqual([]);
+    expect(onOther).toHaveLength(0);
+
+    await goOffline(carol);
+    await sendKey(alice, callId, await epochOf(h, callId), [carol], 'k2');
+    await join(alice, callId, await tab(h, alice), newDevice());
+    expect((await returnBy(h, carol)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes once the call returns to direct', async () => {
+    const { h, alice, bob, callId, epoch } = await migrating();
+    await sendKey(alice, callId, epoch, [bob], 'k');
+    await ready(h, alice, callId, 'direct');
+    const direct = stateWith(alice.client, (state) => state.topology === 'direct');
+    bob.client.emit('group-call:topology-ready', { callId, topology: 'direct' });
+    await direct;
+    await goOffline(bob);
+
+    expect((await returnBy(h, bob)).keys).toEqual([]);
+  });
+
+  it('forgets the envelopes when the call ends', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const epoch = await epochOf(h, callId);
+    const remember = vi.spyOn(GroupKeyStore.prototype, 'remember');
+    alice.client.emit('group-call:keys', { callId, epoch, envelopes: [{ to: bob.id, envelope: 'k' }] });
+    await vi.waitFor(() => expect(remember).toHaveBeenCalled());
+    const store = remember.mock.contexts[0] as GroupKeyStore;
+    remember.mockRestore();
+    const bobId = (await rowOf(h, callId, bob)).id;
+    expect(store.latestFor(callId, bobId, epoch)).toHaveLength(1);
+
+    clock.now += MAX_CALL_DURATION_MS;
+    await h.groupCallService.runMaintenance();
+
+    expect((await h.groupCallRepository.findById(callId))?.state).toBe('ended');
+    expect(store.latestFor(callId, bobId, epoch)).toEqual([]);
+  });
+});
+
+describe('group call queued signal cleanup', () => {
+  it('drops the queued copy on a heartbeat from the bound socket', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    clock.now += SIGNAL_STALE_MS;
+    const first = waitForEvent(bob.client, 'group-call:signal');
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'stale' });
+    await first;
+    await beat(h, bob, callId);
+    await goOffline(bob);
+
+    expect((await returnBy(h, bob)).signals).toEqual([]);
+  });
+
+  it('drops queued signals when a device takes the participation over', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    await goOffline(bob);
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'for-old-device' });
+    await settle();
+    const other = await tab(h, bob);
+    const device = newDevice();
+    await join(bob, callId, other, device);
+    other.disconnect();
+    await settle();
+
+    expect((await returnBy(h, bob, device)).signals).toEqual([]);
   });
 });
 

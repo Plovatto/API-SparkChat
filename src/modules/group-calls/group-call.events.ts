@@ -40,6 +40,13 @@ export interface GroupCallKeyEnvelope {
   envelope: string;
 }
 
+export interface GroupCallKeyPayload {
+  callId: string;
+  epoch: number;
+  from: string;
+  envelope: string;
+}
+
 export interface GroupCallIceServersPayload {
   callId: string;
   iceServers: IceServer[];
@@ -68,6 +75,6 @@ export interface GroupCallServerToClientEvents {
   'group-call:transferred': (payload: { callId: string }) => void;
   'group-call:ring-ended': (payload: { callId: string }) => void;
   'group-call:signal': (payload: { callId: string; from: string; envelope: string }) => void;
-  'group-call:keys': (payload: { callId: string; epoch: number; from: string; envelope: string }) => void;
+  'group-call:keys': (payload: GroupCallKeyPayload) => void;
   'group-call:ice-servers-result': (payload: GroupCallIceServersPayload) => void;
 }

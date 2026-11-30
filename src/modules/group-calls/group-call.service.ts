@@ -32,6 +32,7 @@ import type {
   GroupCallReadyTopology,
   GroupCallStatePayload,
 } from './group-call.events.js';
+import { GroupKeyStore } from './group-call.key-store.js';
 import { leaseOf, type GroupCallRepository } from './group-call.repository.js';
 import { INITIAL_TOPOLOGY, stepTopology, type TopologyEvent, type TopologyState } from './group-call.topology.js';
 import {
@@ -79,6 +80,7 @@ export class GroupCallService {
   private readonly beats = new Map<string, number>();
   private readonly mediaStates = new Map<string, CallMediaState>();
   private readonly signalQueue = new SignalQueue();
+  private readonly relayedKeys = new GroupKeyStore();
   private readonly sfuSince = new Map<string, number>();
   private readonly now: () => number;
   private readonly enabled: boolean;
@@ -203,7 +205,7 @@ export class GroupCallService {
     await this.queue.run(input.callId, async () => {
       const call = await this.requireActiveCall(input.callId);
       const participant = await this.participantOf(call.id, actor.userId);
-      if (!participant || (this.bindings.get(participant.id) !== actor.socketId && !this.resume(participant, actor, input.device))) {
+      if (!participant || (this.bindings.get(participant.id) !== actor.socketId && !(await this.resume(call, participant, actor, input.device)))) {
         throw AppError.of('groupCall.notParticipant');
       }
       const nowMs = this.now();
@@ -247,9 +249,11 @@ export class GroupCallService {
       }
       const deliveries = input.envelopes.map(({ to, envelope }) => ({ peer: requireRecipient(peers, to), envelope }));
       for (const { peer, envelope } of deliveries) {
+        const key = { callId: call.id, epoch: call.epoch, from: actor.userId, envelope };
+        this.relayedKeys.remember(peer.id, key);
         const socketId = this.reachableSocket(peer);
         if (socketId !== null) {
-          this.io.to(socketId).emit('group-call:keys', { callId: call.id, epoch: call.epoch, from: actor.userId, envelope });
+          this.io.to(socketId).emit('group-call:keys', key);
         }
       }
     });
@@ -311,7 +315,10 @@ export class GroupCallService {
         return;
       }
       const bound = this.bindings.get(participant.id) === actor.socketId;
-      const resumed = !bound && input.device !== undefined && this.resume(participant, actor, input.device);
+      const resumed = !bound && input.device !== undefined && (await this.resume(call, participant, actor, input.device));
+      if (bound) {
+        await this.replayRelays(call, participant, actor.socketId);
+      }
       const payload = await this.statePayload(call, await this.repository.activeParticipants(call.id));
       this.io.to(actor.socketId).emit('group-call:state', resumed ? { ...payload, resumable: true } : payload);
       if (resumed) {
@@ -490,6 +497,7 @@ export class GroupCallService {
       this.endRing(call.id, actor.userId, 'answered', actor.socketId);
     }
     await this.repository.bumpEpoch(call.id);
+    this.forgetRelays(call.id);
     await this.advanceTopology(call, { type: 'participants', active: [...userIdsOf(participants), actor.userId], now: nowMs });
     await this.broadcastState(call.id);
   }
@@ -539,8 +547,8 @@ export class GroupCallService {
     const nowMs = this.now();
     this.bind(participant.id, actor.socketId, nowMs);
     this.mediaStates.delete(participant.id);
-    this.signalQueue.delete(call.id);
     await this.repository.bumpEpoch(call.id);
+    this.forgetRelays(call.id);
     if (previous !== undefined && previous !== actor.socketId) {
       this.io.to(previous).emit('group-call:transferred', { callId: call.id });
     }
@@ -556,7 +564,7 @@ export class GroupCallService {
       return;
     }
     this.forgetParticipant(left.id);
-    this.signalQueue.delete(call.id);
+    this.forgetRelays(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
     await this.closeParticipantMedia(left, false);
     await this.dropRelayCredentials([left]);
@@ -583,7 +591,7 @@ export class GroupCallService {
     }
     this.topologies.delete(callId);
     this.aloneSince.delete(callId);
-    this.signalQueue.delete(callId);
+    this.forgetRelays(callId);
     this.sfuSince.delete(callId);
     for (const participant of participants) {
       this.forgetParticipant(participant.id);
@@ -624,6 +632,9 @@ export class GroupCallService {
       this.signalQueue.delete(callId);
       this.sfuSince.set(callId, nowMs);
       return;
+    }
+    if (topology === 'direct') {
+      this.relayedKeys.delete(callId);
     }
     if (this.sfuSince.delete(callId)) {
       await this.dropRelayCredentials(await this.repository.activeParticipants(callId));
@@ -761,15 +772,36 @@ export class GroupCallService {
     }
   }
 
-  private resume(participant: GroupParticipantRecord, actor: CallActor, device: string): boolean {
+  private async resume(call: GroupCallRecord, participant: GroupParticipantRecord, actor: CallActor, device: string): Promise<boolean> {
     if (participant.deviceToken !== device || participant.authSessionId !== this.sessionIdOf(actor) || this.isConnected(this.bindings.get(participant.id))) {
       return false;
     }
     this.bind(participant.id, actor.socketId, this.now());
-    for (const queued of this.signalQueue.take(participant.callId, participant.id, this.now())) {
-      this.io.to(actor.socketId).emit('group-call:signal', queued);
-    }
+    await this.replayRelays(call, participant, actor.socketId);
     return true;
+  }
+
+  private async replayRelays(call: GroupCallRecord, participant: GroupParticipantRecord, socketId: string): Promise<void> {
+    const members = await this.membersOf(call, await this.repository.activeParticipants(call.id));
+    if (!members.some((member) => member.id === participant.id)) {
+      return;
+    }
+    const senders = new Set(userIdsOf(members));
+    for (const queued of this.signalQueue.take(call.id, participant.id, this.now())) {
+      if (senders.has(queued.from)) {
+        this.io.to(socketId).emit('group-call:signal', queued);
+      }
+    }
+    for (const key of this.relayedKeys.latestFor(call.id, participant.id, call.epoch)) {
+      if (senders.has(key.from)) {
+        this.io.to(socketId).emit('group-call:keys', key);
+      }
+    }
+  }
+
+  private forgetRelays(callId: string): void {
+    this.signalQueue.delete(callId);
+    this.relayedKeys.delete(callId);
   }
 
   private reachableSocket(participant: GroupParticipantRecord): string | null {
