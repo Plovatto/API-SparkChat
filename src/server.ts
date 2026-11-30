@@ -14,6 +14,7 @@ import {
   createCloudflareTurnProvider,
 } from './modules/calls/index.js';
 import { createCloudflareUsageMeter, RealtimeCommitmentRepository, RealtimeQuota } from './modules/realtime-quota/index.js';
+import { createGroupCallBridge, GroupCallRepository, GroupCallService } from './modules/group-calls/index.js';
 import { AvatarRepository, AvatarService } from './modules/avatars/index.js';
 import { createGifProvider } from './modules/gifs/index.js';
 import { AiService, AiUsageLimiter, AiUsageRepository, createGeminiRouter, currentUsageDate, ensureAssistantUser, loadAssistantIdentity } from './modules/ai/index.js';
@@ -294,7 +295,15 @@ new AssistantScheduler({
 }).start();
 logger.info(`Web Push: ${pushService.enabled ? 'enabled' : 'disabled (WEB_PUSH_* not set)'}`);
 
-const callService = new CallService(io, callRepository, roomService, messageService, new CallBudget(realtimeQuota), new CallRateLimiter(), turnProvider, {
+const callBudget = new CallBudget(realtimeQuota);
+const callRateLimiter = new CallRateLimiter();
+const groupCallRepository = new GroupCallRepository(db);
+const callService = new CallService(io, callRepository, roomService, messageService, callBudget, callRateLimiter, turnProvider, {
+  push: pushService,
+  groups: createGroupCallBridge(groupCallRepository, false),
+});
+const groupCallService = new GroupCallService(io, groupCallRepository, roomService, callService, callBudget, null, callRateLimiter, turnProvider, {
+  enabled: false,
   push: pushService,
 });
 callService.startMaintenance();
@@ -314,6 +323,7 @@ registerSocketHandlers(io, {
   aiService,
   scheduledMessages: scheduledService,
   callService,
+  groupCallService,
   pushService,
   avatarService,
   transparencyService,

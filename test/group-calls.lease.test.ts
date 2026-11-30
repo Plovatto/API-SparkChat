@@ -7,6 +7,7 @@ import {
   degradeFor,
   leaseBytes,
   nextLeaseWindow,
+  planLease,
   SFU_CLOSE_GRACE_MS,
   SFU_LEASE_MS,
   SFU_RENEW_BEFORE_EXPIRY_MS,
@@ -184,6 +185,34 @@ describe('sfu lease sizing', () => {
   ])('at %s allows video: %s and degrades to %s', (level, video, degrade) => {
     expect(videoAllowed(level)).toBe(video);
     expect(degradeFor(level)).toBe(degrade);
+  });
+});
+
+describe('lease plans', () => {
+  const window = nextLeaseWindow({ audio: 2, video: 3 }, NOW);
+  const current = { window, expiresAtMs: NOW + SFU_LEASE_MS };
+
+  it('opens a fresh window for a participant without a live lease', () => {
+    const fresh = { request: { previous: null, next: nextLeaseWindow({ audio: 2, video: 3 }, NOW), purpose: 'open' }, lease: { window, expiresAtMs: NOW + SFU_LEASE_MS } };
+    expect(planLease(null, { audio: 2, video: 3 }, 'open', NOW)).toEqual(fresh);
+    const later = NOW + SFU_LEASE_MS;
+    expect(planLease(current, { audio: 2, video: 3 }, 'join', later)).toEqual({
+      request: { previous: null, next: nextLeaseWindow({ audio: 2, video: 3 }, later), purpose: 'join' },
+      lease: { window: nextLeaseWindow({ audio: 2, video: 3 }, later), expiresAtMs: later + SFU_LEASE_MS },
+    });
+  });
+
+  it('tops up only the grown coverage and keeps the window end and expiry', () => {
+    const grown = { coverage: { audio: 3, video: 3 }, coveredUntil: window.coveredUntil };
+    expect(planLease(current, { audio: 3, video: 0 }, 'join', NOW + MINUTE_MS)).toEqual({
+      request: { previous: window, next: grown, purpose: 'top-up' },
+      lease: { window: grown, expiresAtMs: current.expiresAtMs },
+    });
+  });
+
+  it('plans nothing when the coverage does not grow', () => {
+    expect(planLease(current, { audio: 2, video: 3 }, 'join', NOW + MINUTE_MS)).toBeNull();
+    expect(planLease(current, { audio: 1, video: 0 }, 'join', NOW + MINUTE_MS)).toBeNull();
   });
 });
 

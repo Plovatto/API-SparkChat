@@ -1,10 +1,10 @@
 export { ANALYTICS_LAG_MS, CallBudget, exceedsUserLimits, RELAY_PEAK_BYTES_PER_SECOND, relayWindowSeconds, userLimitWindows } from './call-budget.js';
-export type { CallClientToServerEvents, CallServerToClientEvents } from './call.events.js';
+export type { CallClientToServerEvents, CallMediaState, CallServerToClientEvents } from './call.events.js';
 export { CallRateLimiter } from './call.rate-limiter.js';
 export { CallRepository } from './call.repository.js';
 export { CallService } from './call.service.js';
-export type { CallPushNotifier } from './call.service.js';
-export { registerCallSocketHandlers } from './call.socket.js';
+export type { CallActor, CallPushNotifier } from './call.service.js';
+export { callIdSchema, createSequentialHandler, deviceSchema, kindSchema, mediaStateSchema, registerCallSocketHandlers } from './call.socket.js';
 export { CALL_ID_PATTERN, HEARTBEAT_TIMEOUT_MS, MAX_CALL_DURATION_MS, RING_TIMEOUT_MS } from './call.types.js';
 export type { CallKind, CallRecord, GroupCallBridge } from './call.types.js';
 export { createCloudflareTurnProvider } from './turn-credentials.js';

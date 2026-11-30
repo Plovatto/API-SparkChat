@@ -81,6 +81,7 @@ describe('call start with a group call bridge', () => {
           const repository = new GroupCallRepository(db);
           state.repository = repository;
           return {
+            enabled: () => false,
             isInCall: async (userId) => {
               if (options.callerJoinsDuringStart && !state.joined && userId !== state.callerId) {
                 state.joined = true;

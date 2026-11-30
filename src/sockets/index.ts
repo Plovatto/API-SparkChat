@@ -3,6 +3,7 @@ import { registerClientEvents } from '../docs/socket-registry.js';
 import type { AiService } from '../modules/ai/index.js';
 import { registerAvatarSocketHandlers, type AvatarService } from '../modules/avatars/index.js';
 import { registerCallSocketHandlers, type CallService } from '../modules/calls/index.js';
+import { registerGroupCallSocketHandlers, type GroupCallService } from '../modules/group-calls/index.js';
 import {
   registerMessageSocketHandlers,
   releaseSocketActivity,
@@ -54,6 +55,7 @@ export interface SocketDeps {
   scheduledMessages?: ScheduleSocketDeps['scheduledMessages'];
   roomRateLimiter: RoomActionRateLimiter;
   callService: CallService;
+  groupCallService: GroupCallService;
   pushService: PushService;
   avatarService: AvatarService;
   transparencyService?: TransparencyService | null;
@@ -117,6 +119,7 @@ export function registerSocketHandlers(io: AppServer, deps: SocketDeps): void {
       onSessionReleased: ({ socket: released, userId }) => {
         releaseSocketActivity(io, released, activityServices, userId);
         deps.callService.releaseSocket(released.id, userId).catch(logHookFailure('onSessionReleased'));
+        deps.groupCallService.releaseSocket(released.id, userId).catch(logHookFailure('onSessionReleased'));
       },
       onAuthenticated: ({ socket: authenticated, userId }) => {
         enforceUserSocketCap(io, userId, connectionLimits.maxPerUser);
@@ -147,6 +150,9 @@ export function registerSocketHandlers(io: AppServer, deps: SocketDeps): void {
       onUserBlocked: ({ userId, blockedUserId }) => {
         deps.callService.endCallsBetween(userId, blockedUserId).catch(logHookFailure('onUserBlocked'));
       },
+      onMemberRemoved: ({ roomId, userId }) => {
+        deps.groupCallService.onRoomMemberRemoved(roomId, userId).catch(logHookFailure('onMemberRemoved'));
+      },
       onRoomKeyPublished: ({ io: server, room }) => {
         if (aiService.isAssistantRoom(room)) {
           aiService.handleRoomKeyPublished(server, room).catch(logHookFailure('onRoomKeyPublished'));
@@ -166,6 +172,7 @@ export function registerSocketHandlers(io: AppServer, deps: SocketDeps): void {
     });
 
     registerCallSocketHandlers(socket, { callService: deps.callService });
+    registerGroupCallSocketHandlers(socket, { groupCallService: deps.groupCallService });
     registerPushSocketHandlers(socket, { pushService: deps.pushService });
     registerAvatarSocketHandlers(io, socket, { avatarService: deps.avatarService, roomService: deps.roomService });
     if (deps.transparencyService) {

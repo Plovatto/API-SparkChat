@@ -54,6 +54,16 @@ function leaseColumns(lease: ParticipantLease | null) {
   };
 }
 
+export function leaseOf(participant: GroupParticipantRecord): ParticipantLease | null {
+  if (participant.leaseExpiresAt === null || participant.leaseCoveredUntil === null) {
+    return null;
+  }
+  return {
+    window: { coverage: { audio: participant.leaseAudio, video: participant.leaseVideo }, coveredUntil: participant.leaseCoveredUntil },
+    expiresAtMs: participant.leaseExpiresAt,
+  };
+}
+
 function liveParticipant(participantId: string) {
   return and(eq(groupCallParticipants.id, participantId), isNull(groupCallParticipants.leftAt));
 }
@@ -300,6 +310,11 @@ export class GroupCallRepository implements SfuUsageSource {
       .from(groupCallInvites)
       .where(and(ringingInvitesOf(callId, nowIso), eq(groupCallInvites.inviteeId, inviteeId)));
     return row ? toInviteRecord(row) : null;
+  }
+
+  async ringingInvites(callId: string, nowIso: string): Promise<GroupInviteRecord[]> {
+    const rows = await this.db.select().from(groupCallInvites).where(ringingInvitesOf(callId, nowIso));
+    return rows.map(toInviteRecord);
   }
 
   async settleInvite(id: string, state: 'accepted' | 'declined' | 'cancelled'): Promise<boolean> {

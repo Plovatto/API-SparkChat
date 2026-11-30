@@ -49,6 +49,7 @@ export interface IncomingCallPush {
   kind: 'voice' | 'video';
   ringExpiresAtMs: number;
   declineToken?: string;
+  group?: true;
 }
 
 export interface CallEndedPush {
@@ -210,7 +211,7 @@ export class PushService {
     }
     this.ringingCalls.set(`${input.userId}:${input.callId}`, input.ringExpiresAtMs + CALL_END_TTL_SECONDS * 1000);
     const topic = pushTopic('call', input.callId);
-    const payload: PushPayload = { t: 'call', callId: input.callId, roomId: input.roomId, kind: input.kind, e: input.ringExpiresAtMs, ...(input.declineToken ? { d: input.declineToken } : {}) };
+    const payload: PushPayload = { t: 'call', callId: input.callId, roomId: input.roomId, kind: input.kind, e: input.ringExpiresAtMs, ...(input.declineToken ? { d: input.declineToken } : {}), ...(input.group ? { group: true as const } : {}) };
     this.enqueue(topic, () => this.deliver(input.userId, payload, { TTL: ttl, urgency: 'high', topic }));
     this.scheduleCallRepeats(`${input.userId}:${input.callId}`, input, topic, payload);
   }

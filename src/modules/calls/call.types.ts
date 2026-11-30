@@ -44,6 +44,7 @@ export interface CallRecord {
 }
 
 export interface GroupCallBridge {
+  enabled(): boolean;
   isInCall(userId: string): Promise<boolean>;
   relaySecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number>;
   onCallEnded?(call: CallRecord): void;

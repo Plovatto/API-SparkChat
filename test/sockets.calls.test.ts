@@ -780,7 +780,7 @@ describe('TURN credentials', () => {
   ])('counts group call relay time towards the limit of %s', async (_window, seconds, windowStart) => {
     const turn = fakeTurn();
     const groupRelay = vi.fn((_userId: string, fromIso: string) => Promise.resolve(fromIso === windowStart ? seconds : 0));
-    const { h, alice, room, aliceClient, bobClient } = await setup({ turn, groups: { isInCall: () => Promise.resolve(false), relaySecondsForUser: groupRelay } });
+    const { h, alice, room, aliceClient, bobClient } = await setup({ turn, groups: { enabled: () => false, isInCall: () => Promise.resolve(false), relaySecondsForUser: groupRelay } });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
     await answer(aliceClient, bobClient, callId);
 

@@ -36,6 +36,7 @@ export interface RoomSocketDeps {
   shouldResetInsteadOfDelete?: ShouldResetInsteadOfDeleteHook;
   onRoomKeyPublished?: OnRoomKeyPublishedHook;
   onUserBlocked?: (input: { userId: string; blockedUserId: string; roomId: string }) => void;
+  onMemberRemoved?: (input: { roomId: string; userId: string }) => void;
 }
 
 const ROOM_CODE_MIN_LENGTH = 8;
@@ -642,6 +643,7 @@ async function handleLeaveGroup(io: AppServer, socket: AppSocket, deps: RoomSock
     if (!updatedRoom) {
       return;
     }
+    deps.onMemberRemoved?.({ roomId, userId });
 
     await socket.leave(roomId);
     await removeUserSocketsFromRoom(io, userId, roomId);
@@ -691,6 +693,7 @@ async function handleRemoveMember(io: AppServer, socket: AppSocket, deps: RoomSo
     if (!updatedRoom) {
       return;
     }
+    deps.onMemberRemoved?.({ roomId, userId: targetUserId });
 
     await removeUserSocketsFromRoom(io, targetUserId, roomId);
     await announceRotation(io, deps, updatedRoom);

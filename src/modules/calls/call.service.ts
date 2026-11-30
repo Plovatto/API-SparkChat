@@ -44,7 +44,7 @@ export interface CallActor {
 }
 
 export interface CallPushNotifier {
-  incomingCall(input: { userId: string; callId: string; roomId: string; kind: CallKind; ringExpiresAtMs: number; declineToken?: string }): void;
+  incomingCall(input: { userId: string; callId: string; roomId: string; kind: CallKind; ringExpiresAtMs: number; declineToken?: string; group?: true }): void;
   callEnded(input: { userId: string; callId: string; reason: CallEndReason | 'answered' }): void;
 }
 
@@ -68,6 +68,7 @@ export interface CallConfig {
   enabled: boolean;
   relayAvailable: boolean;
   degrade: CallDegrade;
+  groups?: true;
 }
 
 interface SocketBindings {
@@ -126,7 +127,12 @@ export class CallService {
       return { enabled: false, relayAvailable: false, degrade: 'none' };
     }
     const snapshot = await this.budget.snapshot();
-    return { enabled: true, relayAvailable: this.turnProvider !== null && snapshot.relayAvailable, degrade: snapshot.degrade };
+    return {
+      enabled: true,
+      relayAvailable: this.turnProvider !== null && snapshot.relayAvailable,
+      degrade: snapshot.degrade,
+      ...(this.groups?.enabled() ? { groups: true as const } : {}),
+    };
   }
 
   startMaintenance(): () => void {
@@ -757,7 +763,7 @@ export class CallService {
     return call;
   }
 
-  private async isBusy(userId: string): Promise<boolean> {
+  async isBusy(userId: string): Promise<boolean> {
     if (await this.repository.findOpenForUser(userId)) {
       return true;
     }

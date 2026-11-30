@@ -1,6 +1,6 @@
 import type { groupCallInvites, groupCallParticipants, groupCalls, groupCallSfuSessions, groupCallTracks } from '../../database/schema.js';
 import { HEARTBEAT_TIMEOUT_MS, type CallKind } from '../calls/index.js';
-import type { LeaseWindow } from './sfu-lease.js';
+import type { AdmissionPurpose, LeaseWindow } from './sfu-lease.js';
 
 export type SfuTrackKind = 'audio' | 'camera' | 'screen';
 
@@ -69,3 +69,20 @@ export type NewParticipant = Pick<GroupParticipantRecord, 'id' | 'userId' | 'dev
 };
 
 export type NewInvite = Omit<GroupInviteRecord, 'state'>;
+
+export interface LeaseHolder {
+  participantId: string;
+  userId: string;
+  lease: ParticipantLease | null;
+}
+
+export interface LeaseGrantResult {
+  granted: boolean;
+  leases: Map<string, ParticipantLease>;
+}
+
+export interface GroupCallMediaControl {
+  grantLeases(callId: string, holders: LeaseHolder[], activeCount: number, purpose: AdmissionPurpose): Promise<LeaseGrantResult>;
+  closeParticipant(participant: GroupParticipantRecord, options: { tail: boolean }): Promise<void>;
+  closeCall(callId: string): Promise<void>;
+}

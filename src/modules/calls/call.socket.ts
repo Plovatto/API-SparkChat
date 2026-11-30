@@ -12,21 +12,21 @@ export interface CallSocketDeps {
   callService: CallService;
 }
 
-const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
+export const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
 const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
-const kindSchema = z.enum(['voice', 'video']);
+export const kindSchema = z.enum(['voice', 'video']);
 const degradeSchema = z.enum(['none', 'video-360', 'audio-only-relay']);
 const endReasonSchema = z.enum(['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed', 'connection-lost']);
 const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
 
-const deviceSchema = z
+export const deviceSchema = z
   .string()
   .regex(/^[A-Za-z0-9_-]{16,64}$/)
   .openapi({ description: 'Token aleatório da aba, guardado só nela. Uma aba que volta num socket novo (troca de rede ou recarga) com o mesmo token é reconhecida como o mesmo aparelho' });
 const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().trim().min(1), kind: kindSchema, envelope: envelopeSchema, device: deviceSchema.optional() });
 const acceptPayloadSchema = z.object({ callId: callIdSchema, envelope: envelopeSchema, device: deviceSchema.optional() });
 const callIdPayloadSchema = z.object({ callId: callIdSchema });
-const mediaStateSchema = z
+export const mediaStateSchema = z
   .object({ muted: z.boolean(), camera: z.boolean() })
   .openapi({ description: 'Estado do microfone e da câmera deste aparelho. O servidor só repassa aos outros aparelhos da mesma conta, para que uma troca de aparelho mantenha o mesmo estado' });
 const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional() });
@@ -73,7 +73,12 @@ registerServerEvents(
     'call:transfer-failed',
   ],
   {
-    'call:config': z.object({ enabled: z.boolean(), relayAvailable: z.boolean(), degrade: degradeSchema }),
+    'call:config': z.object({
+      enabled: z.boolean(),
+      relayAvailable: z.boolean(),
+      degrade: degradeSchema,
+      groups: z.literal(true).optional().openapi({ description: 'Presente só quando as chamadas em grupo estão ligadas neste servidor' }),
+    }),
     'call:incoming': z.object({
       callId: callIdSchema,
       roomId: z.string(),
@@ -127,7 +132,7 @@ function actorOf(socket: AppSocket): CallActor | null {
 
 const MAX_QUEUED_EVENTS = 64;
 
-function createSequentialHandler(socket: AppSocket) {
+export function createSequentialHandler(socket: AppSocket) {
   let tail: Promise<void> = Promise.resolve();
   let queued = 0;
 

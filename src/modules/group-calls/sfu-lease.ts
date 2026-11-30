@@ -1,6 +1,6 @@
 import { ANALYTICS_LAG_MS, exceedsUserLimits, RELAY_PEAK_BYTES_PER_SECOND, userLimitWindows, type CallBudget } from '../calls/index.js';
 import type { QuotaLevel, RealtimeQuota } from '../realtime-quota/index.js';
-import type { GroupDegrade } from './group-call.types.js';
+import type { GroupDegrade, ParticipantLease } from './group-call.types.js';
 
 export const SFU_LEASE_MS = 300_000;
 export const SFU_RENEW_BEFORE_EXPIRY_MS = 60_000;
@@ -19,6 +19,8 @@ export interface LeaseWindow {
 }
 
 export type LeasePurpose = 'open' | 'join' | 'renew' | 'top-up';
+
+export type AdmissionPurpose = Extract<LeasePurpose, 'open' | 'join'>;
 
 export interface LeaseRequest {
   userId: string;
@@ -73,6 +75,25 @@ export function commitmentBytes(previous: LeaseWindow | null, next: LeaseWindow,
   return leaseBytes(added, covered.coveredUntil - nowMs) + leaseBytes(next.coverage, next.coveredUntil - covered.coveredUntil);
 }
 
+export interface LeasePlan {
+  request: Omit<LeaseRequest, 'userId'>;
+  lease: ParticipantLease;
+}
+
+export function planLease(current: ParticipantLease | null, coverage: LeaseCoverage, purpose: AdmissionPurpose, nowMs: number): LeasePlan | null {
+  if (!current || current.expiresAtMs <= nowMs) {
+    const next = nextLeaseWindow(coverage, nowMs);
+    return { request: { previous: null, next, purpose }, lease: { window: next, expiresAtMs: nowMs + SFU_LEASE_MS } };
+  }
+  const previous = current.window;
+  const grown = { audio: Math.max(previous.coverage.audio, coverage.audio), video: Math.max(previous.coverage.video, coverage.video) };
+  if (grown.audio === previous.coverage.audio && grown.video === previous.coverage.video) {
+    return null;
+  }
+  const next = { coverage: grown, coveredUntil: previous.coveredUntil };
+  return { request: { previous, next, purpose: 'top-up' }, lease: { window: next, expiresAtMs: current.expiresAtMs } };
+}
+
 export class SfuLeases {
   constructor(
     private readonly quota: RealtimeQuota,
@@ -108,7 +129,7 @@ export class SfuLeases {
     return exceedsUserLimits(monthSeconds, daySeconds);
   }
 
-  private async admits(purpose: 'open' | 'join', current: number): Promise<boolean> {
+  private async admits(purpose: AdmissionPurpose, current: number): Promise<boolean> {
     const { healthy, exhausted, level } = await this.budget.snapshot();
     if (!healthy || exhausted || (purpose === 'open' && level === 'no-new-calls')) {
       return false;

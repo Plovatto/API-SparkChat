@@ -34,7 +34,7 @@ export interface CallClientToServerEvents {
 }
 
 export interface CallServerToClientEvents {
-  'call:config': (payload: { enabled: boolean; relayAvailable: boolean; degrade: CallDegrade }) => void;
+  'call:config': (payload: { enabled: boolean; relayAvailable: boolean; degrade: CallDegrade; groups?: true }) => void;
   'call:incoming': (payload: { callId: string; roomId: string; kind: CallKind; callerId: string; envelope: string; ringExpiresAt: string }) => void;
   'call:accepted': (payload: { callId: string; envelope: string; deviceId: string }) => void;
   'call:answered-elsewhere': (payload: { callId: string }) => void;

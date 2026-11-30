@@ -168,6 +168,18 @@ describe('push service', () => {
     expect(JSON.parse(sender.mock.calls[0]?.[1] as string)).toMatchObject({ t: 'call', callId: 'c1', roomId: 'r', kind: 'video', d: 'tok' });
   });
 
+  it('marks a group call ring in the incoming push and leaves 1:1 rings unmarked', async () => {
+    const sender = vi.fn<PushSender>(() => Promise.resolve());
+    const { service } = await build({ sender });
+    await service.subscribe('u1', 's-u1', subscription());
+    service.incomingCall({ userId: 'u1', callId: 'g1', roomId: 'r', kind: 'video', ringExpiresAtMs: Date.now() + 30_000, group: true });
+    service.incomingCall({ userId: 'u1', callId: 'c1', roomId: 'r', kind: 'voice', ringExpiresAtMs: Date.now() + 30_000 });
+    await service.idle();
+    const payloads = sender.mock.calls.map((call) => JSON.parse(call[1]) as Record<string, unknown>);
+    expect(payloads.find((payload) => payload.callId === 'g1')).toMatchObject({ t: 'call', callId: 'g1', group: true });
+    expect(payloads.find((payload) => payload.callId === 'c1')).not.toHaveProperty('group');
+  });
+
   it('skips expired rings, skips call-end without a ring and keeps subscriptions on transient failures', async () => {
     const sender = vi.fn<PushSender>(() => Promise.reject(new PushDeliveryError(null)));
     const { service, repository } = await build({ sender });
