@@ -2262,3 +2262,32 @@ describe('call transfer between devices', () => {
     expect((await refused).code).toBe('call.notAllowed');
   });
 });
+
+describe('group capability on the heartbeat', () => {
+  it('accepts heartbeats with and without groups and still posts the system message of a call that is never upgraded', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const errors = collectEvents<ErrorEvent>(aliceClient, 'error');
+
+    aliceClient.emit('call:heartbeat', { callId, groups: true, device: 'alice-device-token-0001' });
+    bobClient.emit('call:heartbeat', { callId });
+    await beat(aliceClient, callId, false);
+    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
+    aliceClient.emit('call:hangup', { callId });
+
+    expect(await ended).toMatchObject({ callId, reason: 'completed' });
+    expect(errors).toEqual([]);
+    await vi.waitFor(async () => expect(await systemEventTypes(h, room.id)).toEqual(['call.ended']));
+  });
+
+  it('rejects a groups flag that is not true', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+
+    const error = expectError(aliceClient, 'call:heartbeat');
+    aliceClient.emit('call:heartbeat', { callId, groups: false });
+    expect((await error).code).toBe('validation.invalidPayload');
+  });
+});

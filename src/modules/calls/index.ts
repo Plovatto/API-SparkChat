@@ -2,13 +2,14 @@ export { ANALYTICS_LAG_MS, CallBudget, exceedsUserLimits, RELAY_PEAK_BYTES_PER_S
 export type { CallClientToServerEvents, CallMediaState, CallServerToClientEvents } from './call.events.js';
 export { CallRateLimiter } from './call.rate-limiter.js';
 export { CallRepository } from './call.repository.js';
-export { CallService } from './call.service.js';
-export type { CallActor, CallPushNotifier } from './call.service.js';
+export { CallService, privateCallPeer } from './call.service.js';
+export type { CallActor, CallHandOver, CallPushNotifier, HandOverParticipant, HandOverSource } from './call.service.js';
 export { SignalQueue } from './call.signal-queue.js';
 export {
   callIdSchema,
   createSequentialHandler,
   deviceSchema,
+  envelopeSchema,
   iceServerSchema,
   kindSchema,
   mediaStateSchema,

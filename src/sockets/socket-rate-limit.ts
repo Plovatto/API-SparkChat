@@ -42,6 +42,8 @@ export const DEFAULT_SOCKET_EVENT_BUDGETS: SocketEventBudgets = {
     'group-call:keys': { capacity: 40, refillPerSecond: 4 },
     'group-call:topology-ready': roomAction,
     'group-call:ice-servers': roomAction,
+    'group-call:invite': roomAction,
+    'group-call:candidates': roomAction,
     'push:config': accountAction,
     'push:subscribe': accountAction,
     'push:unsubscribe': accountAction,

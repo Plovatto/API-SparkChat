@@ -13,7 +13,7 @@ export interface CallSocketDeps {
 }
 
 export const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
-const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
+export const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
 export const kindSchema = z.enum(['voice', 'video']);
 const degradeSchema = z.enum(['none', 'video-360', 'audio-only-relay']);
 const endReasonSchema = z.enum(['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed', 'connection-lost']);
@@ -29,7 +29,7 @@ const callIdPayloadSchema = z.object({ callId: callIdSchema });
 export const mediaStateSchema = z
   .object({ muted: z.boolean(), camera: z.boolean() })
   .openapi({ description: 'Estado do microfone e da câmera deste aparelho. O servidor só repassa aos outros aparelhos da mesma conta, para que uma troca de aparelho mantenha o mesmo estado' });
-const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional() });
+const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional(), groups: z.literal(true).optional().openapi({ description: 'Enviado só por clientes que sabem virar uma chamada em grupo. Sem ele, este aparelho não pode ser levado para uma chamada em grupo e um convite a partir desta chamada é recusado' }) });
 const hangupPayloadSchema = z.object({ callId: callIdSchema, force: z.boolean().optional() });
 export const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
 export const relayedSignalSchema = z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema });
@@ -210,7 +210,7 @@ export function registerCallSocketHandlers(socket: AppSocket, deps: CallSocketDe
     handle('call:heartbeat', (actor) => {
       const input = heartbeatPayloadSchema.parse(payload);
       callService.noteDevice(actor, input.device);
-      return callService.heartbeat(actor, input.callId, input.relayed, input.media);
+      return callService.heartbeat(actor, input.callId, input.relayed, input.media, input.groups);
     });
   });
 

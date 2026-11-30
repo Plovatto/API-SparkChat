@@ -1,4 +1,7 @@
+import type { SQL } from 'drizzle-orm';
+import type { BatchItem } from 'drizzle-orm/batch';
 import { logger } from '../../config/logger.js';
+import { isUniqueViolation } from '../../database/unique-violation.js';
 import { AppError } from '../../lib/app-error.js';
 import type { AppServer } from '../../sockets/events.js';
 import { emitToUser, isUserSocket, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
@@ -77,6 +80,31 @@ export interface CallConfig {
   groups?: true;
 }
 
+export interface CallHandOver {
+  guard: SQL;
+  statements(call: CallRecord, endedAtIso: string): BatchItem<'sqlite'>[];
+  announce(ended: CallRecord): void;
+}
+
+export interface HandOverParticipant {
+  userId: string;
+  socketId: string | null;
+  device: string | null;
+  authSessionId: string | null;
+  groupCapable: boolean;
+}
+
+export interface HandOverSource {
+  callId: string;
+  kind: CallKind;
+  participants: HandOverParticipant[];
+}
+
+interface GroupCapableSocket {
+  socketId: string;
+  authSessionId: string;
+}
+
 interface SocketBindings {
   caller?: string;
   callee?: string;
@@ -103,6 +131,7 @@ export class CallService {
   private readonly signalQueue = new SignalQueue();
   private readonly socketDevices = new Map<string, string>();
   private readonly boundDevices = new Map<string, Partial<Record<CallRole, string>>>();
+  private readonly groupCapable = new Map<string, Partial<Record<CallRole, GroupCapableSocket>>>();
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly graceUntil: number;
@@ -224,7 +253,7 @@ export class CallService {
     assertEnvelopeSize(input.envelope);
 
     const room = await this.roomService.getRoomById(input.roomId);
-    const calleeId = room ? this.resolveCallee(room, actor.userId) : null;
+    const calleeId = room ? privateCallPeer(this.roomService, room, actor.userId) : null;
     if (!calleeId) {
       throw AppError.of('call.notAllowed');
     }
@@ -545,7 +574,7 @@ export class CallService {
     });
   }
 
-  async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState): Promise<void> {
+  async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState, groups?: true): Promise<void> {
     this.requireEnabled();
     const call = await this.requireParticipant(callId, actor.userId);
     if (isLiveState(call.state)) {
@@ -558,6 +587,7 @@ export class CallService {
           throw AppError.of('call.notAllowed');
         }
         await this.takeOver(call, role, actor.socketId);
+        this.noteGroupCapable(call.id, role, actor.socketId, groups);
         if (media) {
           await this.rememberMedia(call, role, actor.socketId, media);
         } else {
@@ -566,6 +596,7 @@ export class CallService {
         return;
       }
       this.markBeat(call.id, role);
+      this.noteGroupCapable(call.id, role, actor.socketId, groups);
       this.signalQueue.drop(call.id, role);
       await this.rememberMedia(call, role, actor.socketId, media);
       await this.repository.touchHeartbeat(callId, this.nowIso());
@@ -573,6 +604,65 @@ export class CallService {
         await this.dropRelayCredentials(call, role);
       }
     }
+  }
+
+  private noteGroupCapable(callId: string, role: CallRole, socketId: string, groups: true | undefined): void {
+    const sockets = this.groupCapable.get(callId) ?? {};
+    const authSessionId = this.io.sockets.sockets.get(socketId)?.data.sessionId;
+    if (groups && authSessionId) {
+      sockets[role] = { socketId, authSessionId };
+    } else {
+      delete sockets[role];
+    }
+    this.groupCapable.set(callId, sockets);
+  }
+
+  async handOverSource(callId: string): Promise<HandOverSource | null> {
+    const call = await this.repository.findById(callId);
+    if (!call || !isLiveState(call.state)) {
+      return null;
+    }
+    const participants = (['caller', 'callee'] as const).map((role) => {
+      const socketId = this.boundSocket(call, role) ?? null;
+      const device = this.boundDevices.get(call.id)?.[role] ?? null;
+      const capable = this.groupCapable.get(call.id)?.[role];
+      const current = capable !== undefined && capable.socketId === socketId;
+      return {
+        userId: roleUserId(call, role),
+        socketId,
+        device,
+        authSessionId: current ? capable.authSessionId : null,
+        groupCapable: current && device !== null,
+      };
+    });
+    return { callId: call.id, kind: call.kind, participants };
+  }
+
+  async handOver(callId: string, handOver: CallHandOver): Promise<CallRecord | null> {
+    const call = await this.repository.findById(callId);
+    if (!call || !isLiveState(call.state)) {
+      return null;
+    }
+    const endedAtIso = this.nowIso();
+    let ended: CallRecord | null;
+    try {
+      ended = await this.repository.end(call.id, call.state, 'completed', endedAtIso, {
+        markRevoked: this.turnProvider === null,
+        guard: handOver.guard,
+        extra: handOver.statements(call, endedAtIso),
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return null;
+      }
+      throw err;
+    }
+    if (!ended) {
+      return null;
+    }
+    handOver.announce(ended);
+    await this.afterEnd(ended, { systemMessage: false });
+    return ended;
   }
 
   private async rememberMedia(call: CallRecord, role: CallRole, socketId: string, media: CallMediaState | undefined): Promise<void> {
@@ -739,20 +829,6 @@ export class CallService {
     }
   }
 
-  private resolveCallee(room: RoomRecord, callerId: string): string | null {
-    if (room.type !== 'private' || room.participants.length !== 2 || !room.participants.includes(callerId)) {
-      return null;
-    }
-    if (room.participants.includes(ASSISTANT_USER_ID)) {
-      return null;
-    }
-    const calleeId = room.participants.find((id) => id !== callerId);
-    if (!calleeId || this.roomService.isBlocked(room, callerId)) {
-      return null;
-    }
-    return calleeId;
-  }
-
   private async requireParticipant(callId: string, userId: string, requiredRole?: CallRole): Promise<CallRecord> {
     const call = await this.repository.findById(callId);
     if (!call) {
@@ -806,9 +882,10 @@ export class CallService {
     return null;
   }
 
-  private async afterEnd(call: CallRecord): Promise<void> {
+  private async afterEnd(call: CallRecord, options: { systemMessage?: boolean } = {}): Promise<void> {
     this.bindings.delete(call.id);
     this.boundDevices.delete(call.id);
+    this.groupCapable.delete(call.id);
     this.beats.delete(call.id);
     this.mediaStates.delete(call.id);
     this.connectedAt.delete(call.id);
@@ -823,8 +900,11 @@ export class CallService {
       this.push?.callEnded({ userId: call.calleeId, callId: call.id, reason: payload.reason });
     }
 
+    this.groups?.onCallEnded?.(call);
     this.budget.invalidate();
-    await this.postSystemMessage(call);
+    if (options.systemMessage !== false) {
+      await this.postSystemMessage(call);
+    }
     await this.revokeCredentials(call);
   }
 
@@ -1033,6 +1113,20 @@ export class CallService {
 }
 
 type IncomingCallPayload = Parameters<CallServerToClientEvents['call:incoming']>[0];
+
+export function privateCallPeer(roomService: RoomService, room: RoomRecord, userId: string): string | null {
+  if (room.type !== 'private' || room.participants.length !== 2 || !room.participants.includes(userId)) {
+    return null;
+  }
+  if (room.participants.includes(ASSISTANT_USER_ID)) {
+    return null;
+  }
+  const peerId = room.participants.find((id) => id !== userId);
+  if (!peerId || roomService.isBlocked(room, userId)) {
+    return null;
+  }
+  return peerId;
+}
 
 function roleUserId(call: CallRecord, role: CallRole): string {
   return role === 'caller' ? call.callerId : call.calleeId;

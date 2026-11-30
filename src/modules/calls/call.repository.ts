@@ -1,4 +1,5 @@
-import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import type { BatchItem } from 'drizzle-orm/batch';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
 import { elapsedMsSql } from '../../database/elapsed-ms.js';
 import { callUsage, calls } from '../../database/schema.js';
@@ -26,14 +27,20 @@ export interface NewCall {
   createdAt: string;
 }
 
-function relaySecondsSql(prefix: 'caller' | 'callee'): string {
-  return `(${prefix}_relay_ms + CASE WHEN ${prefix}_relay_since IS NOT NULL THEN MAX(0, ROUND((julianday(ended_at) - julianday(${prefix}_relay_since)) * 86400000)) ELSE 0 END) / 1000.0`;
+function relaySecondsSql(prefix: 'caller' | 'callee', endedAtIso: string): SQL {
+  const relayMs = sql.raw(`${prefix}_relay_ms`);
+  const relaySince = sql.raw(`${prefix}_relay_since`);
+  return sql`(${relayMs} + CASE WHEN ${relaySince} IS NOT NULL THEN MAX(0, ROUND((julianday(${endedAtIso}) - julianday(${relaySince})) * 86400000)) ELSE 0 END) / 1000.0`;
 }
 
-const ENDED_RELAY_SECONDS = sql.raw(`(${relaySecondsSql('caller')}) + (${relaySecondsSql('callee')})`);
+function endedRelaySeconds(endedAtIso: string): SQL {
+  return sql`(${relaySecondsSql('caller', endedAtIso)}) + (${relaySecondsSql('callee', endedAtIso)})`;
+}
 
 export interface EndOptions {
   markRevoked?: boolean;
+  guard?: SQL;
+  extra?: BatchItem<'sqlite'>[];
 }
 
 export class CallRepository {
@@ -133,26 +140,23 @@ export class CallRepository {
   }
 
   async end(id: string, fromState: CallState, reason: CallEndReason, endedAtIso: string, options: EndOptions = {}): Promise<CallRecord | null> {
-    const endStatement = this.db
-      .update(calls)
-      .set({ state: 'ended', endReason: reason, endedAt: endedAtIso })
-      .where(and(eq(calls.id, id), eq(calls.state, fromState)))
-      .returning();
+    const endable = and(eq(calls.id, id), eq(calls.state, fromState), options.guard);
     const usageStatement = this.db.run(sql`
       INSERT INTO call_usage (month, estimated_bytes)
-      SELECT substr(ended_at, 1, 7),
-        CAST((${ENDED_RELAY_SECONDS}) * ${BITRATE_CEILING_BYTES_PER_SECOND} AS INTEGER)
+      SELECT substr(${endedAtIso}, 1, 7),
+        CAST((${endedRelaySeconds(endedAtIso)}) * ${BITRATE_CEILING_BYTES_PER_SECOND} AS INTEGER)
       FROM calls
-      WHERE id = ${id} AND changes() > 0 AND (caller_relay_ms > 0 OR callee_relay_ms > 0 OR caller_relay_since IS NOT NULL OR callee_relay_since IS NOT NULL) AND answered_at IS NOT NULL AND ended_at IS NOT NULL
+      WHERE ${endable} AND (caller_relay_ms > 0 OR callee_relay_ms > 0 OR caller_relay_since IS NOT NULL OR callee_relay_since IS NOT NULL) AND answered_at IS NOT NULL
       ON CONFLICT(month) DO UPDATE SET estimated_bytes = estimated_bytes + excluded.estimated_bytes
     `);
+    const endStatement = this.db.update(calls).set({ state: 'ended', endReason: reason, endedAt: endedAtIso }).where(endable).returning();
     const markerStatement = options.markRevoked
       ? this.db
           .update(calls)
           .set({ turnRevokedAt: endedAtIso })
           .where(and(eq(calls.id, id), eq(calls.state, 'ended'), or(isNotNull(calls.turnUsername), isNotNull(calls.calleeTurnUsername))))
       : this.db.run(sql`SELECT 1`);
-    const [rows] = await this.db.batch([endStatement, usageStatement, markerStatement]);
+    const [, rows] = await this.db.batch([usageStatement, endStatement, ...(options.extra ?? []), markerStatement]);
     const [row] = rows;
     return row ? toRecord(row) : null;
   }

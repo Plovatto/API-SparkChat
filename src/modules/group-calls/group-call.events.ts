@@ -54,6 +54,8 @@ export interface GroupCallIceServersPayload {
   degrade: GroupDegrade;
 }
 
+export type GroupCallInviteOutcome = 'ringing' | 'accepted' | 'declined' | 'expired';
+
 export interface GroupCallClientToServerEvents {
   'group-call:start': (payload: { callId: string; roomId: string; kind: CallKind; device: string }) => void;
   'group-call:join': (payload: { callId: string; device: string }) => void;
@@ -65,6 +67,8 @@ export interface GroupCallClientToServerEvents {
   'group-call:keys': (payload: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }) => void;
   'group-call:topology-ready': (payload: { callId: string; topology: GroupCallReadyTopology }) => void;
   'group-call:ice-servers': (payload: { callId: string }) => void;
+  'group-call:invite': (payload: { callId: string; inviteeId: string; envelope: string; device: string }) => void;
+  'group-call:candidates': (payload: { callId: string }) => void;
 }
 
 export interface GroupCallServerToClientEvents {
@@ -77,4 +81,7 @@ export interface GroupCallServerToClientEvents {
   'group-call:signal': (payload: { callId: string; from: string; envelope: string }) => void;
   'group-call:keys': (payload: GroupCallKeyPayload) => void;
   'group-call:ice-servers-result': (payload: GroupCallIceServersPayload) => void;
+  'group-call:candidates-result': (payload: { callId: string; userIds: string[] }) => void;
+  'group-call:invite-update': (payload: { callId: string; inviteeId: string; outcome: GroupCallInviteOutcome }) => void;
+  'group-call:upgraded': (payload: { fromCallId: string; callId: string }) => void;
 }

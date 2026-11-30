@@ -69,6 +69,14 @@ function liveParticipant(participantId: string) {
   return and(eq(groupCallParticipants.id, participantId), isNull(groupCallParticipants.leftAt));
 }
 
+function liveSourceCall(sourceCallId: string): SQL {
+  return sql`EXISTS (SELECT 1 FROM calls WHERE id = ${sourceCallId} AND state IN ('accepted', 'active'))`;
+}
+
+function upgradeCallIn(groupCallId: string, sourceCallId: string, state: GroupCallState): SQL {
+  return sql`EXISTS (SELECT 1 FROM group_calls WHERE id = ${groupCallId} AND source_call_id = ${sourceCallId} AND state = ${state})`;
+}
+
 function ringingInvitesOf(callId: string, nowIso: string) {
   return and(eq(groupCallInvites.callId, callId), eq(groupCallInvites.state, 'ringing'), gt(groupCallInvites.expiresAt, nowIso));
 }
@@ -101,19 +109,18 @@ export class GroupCallRepository implements SfuUsageSource {
     }
   }
 
-  async createPendingUpgrade(call: NewGroupCall): Promise<GroupCallRecord> {
+  async createPendingUpgrade(call: NewGroupCall): Promise<GroupCallRecord | null> {
     if (call.sourceCallId === null) {
       throw new Error('A pending upgrade needs a source call');
     }
-    await this.db
-      .insert(groupCalls)
-      .values({ ...call, state: 'pending', topology: 'direct' })
-      .onConflictDoNothing();
-    const live = await this.findLiveBySource(call.sourceCallId);
-    if (!live) {
-      throw new Error('The pending upgrade could not be stored');
-    }
-    return live;
+    const sourceLive = liveSourceCall(call.sourceCallId);
+    await this.db.run(sql`
+      INSERT INTO group_calls (id, origin, room_id, source_call_id, kind, state, topology, epoch, created_by, created_at)
+      SELECT ${call.id}, ${call.origin}, ${call.roomId}, ${call.sourceCallId}, ${call.kind}, 'pending', 'direct', 0, ${call.createdBy}, ${call.createdAt}
+      WHERE ${sourceLive}
+      ON CONFLICT DO NOTHING
+    `);
+    return this.findCall(and(eq(groupCalls.sourceCallId, call.sourceCallId), eq(groupCalls.state, 'pending'), sourceLive));
   }
 
   async join(callId: string, participant: NewParticipant): Promise<'joined' | 'full' | 'user-busy' | 'ended'> {
@@ -145,15 +152,27 @@ export class GroupCallRepository implements SfuUsageSource {
     }
   }
 
+  upgradeGuard(input: { groupCallId: string; sourceCallId: string; userIds: string[]; inviteeId: string }): SQL {
+    return sql`(${upgradeCallIn(input.groupCallId, input.sourceCallId, 'pending')} AND ${this.userFreeGuard(input.inviteeId)} AND ${noLiveGroupParticipation(input.userIds)})`;
+  }
+
   upgradeStatements(input: { groupCallId: string; sourceCallId: string; endedAtIso: string; participants: NewParticipant[] }): BatchItem<'sqlite'>[] {
     const sourceEnded = sql`EXISTS (SELECT 1 FROM calls WHERE id = ${input.sourceCallId} AND state = 'ended' AND ended_at = ${input.endedAtIso})`;
     const activate = this.db
       .update(groupCalls)
       .set({ state: 'active' })
-      .where(and(eq(groupCalls.id, input.groupCallId), eq(groupCalls.sourceCallId, input.sourceCallId), eq(groupCalls.state, 'pending'), sourceEnded));
-    const activated = sql`EXISTS (SELECT 1 FROM group_calls WHERE id = ${input.groupCallId} AND source_call_id = ${input.sourceCallId} AND state = 'active')`;
+      .where(
+        and(
+          sql`changes() > 0`,
+          eq(groupCalls.id, input.groupCallId),
+          eq(groupCalls.sourceCallId, input.sourceCallId),
+          eq(groupCalls.state, 'pending'),
+          sourceEnded,
+        ),
+      );
+    const activated = upgradeCallIn(input.groupCallId, input.sourceCallId, 'active');
     const inserts = input.participants.map((participant) =>
-      this.insertParticipant(input.groupCallId, participant, sql`${sourceEnded} AND ${activated} AND ${this.userFreeGuard(participant.userId)}`),
+      this.insertParticipant(input.groupCallId, participant, sql`changes() > 0 AND ${activated} AND ${this.userFreeGuard(participant.userId)}`),
     );
     return [activate, ...inserts];
   }

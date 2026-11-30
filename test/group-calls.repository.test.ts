@@ -62,6 +62,16 @@ async function startCall(id = 'g', host = 'host', roomId = `room-${id}`): Promis
   expect(await repo.createRoomCall(roomCall(id, roomId, host), participant(host))).toBe('created');
 }
 
+async function liveOneToOne(id = 'source', callerId = 's1', calleeId = 's2'): Promise<void> {
+  expect(await callRepo.insertIfBothFree(oneToOne(callerId, calleeId, id))).toBe(true);
+  expect(await callRepo.accept(id, calleeId, 'socket', NOW_ISO, iso(NOW - 45_000))).not.toBeNull();
+}
+
+async function pendingFrom(id: string, sourceCallId = 'source'): Promise<void> {
+  await liveOneToOne(sourceCallId);
+  expect(await repo.createPendingUpgrade(upgradeCall(id, sourceCallId))).toMatchObject({ id, state: 'pending' });
+}
+
 async function emptyCall(id = 'g'): Promise<void> {
   await startCall(id);
   await repo.leave('p-host', 'left', NOW_ISO);
@@ -241,7 +251,7 @@ describe('joining a group call', () => {
   });
 
   it('refuses unknown, pending and ended calls', async () => {
-    await repo.createPendingUpgrade(upgradeCall('pending', 'source'));
+    await pendingFrom('pending');
     await startCall();
     await repo.end('g', 'completed', NOW_ISO, NOW);
 
@@ -369,7 +379,7 @@ describe('call state', () => {
 
   it('finds live calls by room and by source', async () => {
     await startCall('g', 'host', 'room');
-    await repo.createPendingUpgrade(upgradeCall('pending', 'source'));
+    await pendingFrom('pending');
 
     expect(await repo.findLiveByRoom('room')).toMatchObject({ id: 'g' });
     expect(await repo.findLiveBySource('source')).toMatchObject({ id: 'pending', state: 'pending' });
@@ -440,7 +450,7 @@ describe('call state', () => {
     await startCall('h', 'b');
     await startCall('old', 'c');
     await repo.end('old', 'completed', NOW_ISO, NOW);
-    await repo.createPendingUpgrade(upgradeCall('pending', 'source'));
+    await pendingFrom('pending');
     await repo.addInvites([invite('i1', 'z', { callId: 'pending' })]);
     await addSession('s', 'a', NOW);
 
@@ -460,8 +470,15 @@ describe('call state', () => {
 
 describe('upgrading a 1:1 call', () => {
   async function pendingUpgrade(): Promise<void> {
-    await callRepo.insertIfBothFree(oneToOne('a', 'b', 'source'));
+    await liveOneToOne('source', 'a', 'b');
     await repo.createPendingUpgrade(upgradeCall('g', 'source'));
+  }
+
+  function endSource(guard = repo.userFreeGuard('c')) {
+    return db
+      .update(calls)
+      .set({ state: 'ended', endedAt: NOW_ISO, endReason: 'completed' })
+      .where(and(eq(calls.id, 'source'), eq(calls.state, 'accepted'), guard));
   }
 
   function upgrade(participants: NewParticipant[], endedAtIso = NOW_ISO) {
@@ -476,6 +493,7 @@ describe('upgrading a 1:1 call', () => {
   const trio = () => [participant('a'), participant('b'), participant('c')];
 
   it('creates one pending call per source', async () => {
+    await liveOneToOne();
     const [first, second] = await Promise.all([
       repo.createPendingUpgrade(upgradeCall('g', 'source')),
       repo.createPendingUpgrade(upgradeCall('h', 'source')),
@@ -491,42 +509,61 @@ describe('upgrading a 1:1 call', () => {
     expect(await repo.findLive()).toEqual([]);
   });
 
+  it('stores a pending upgrade only while the source call is live', async () => {
+    expect(await repo.createPendingUpgrade(upgradeCall('missing', 'nowhere'))).toBeNull();
+    await callRepo.insertIfBothFree(oneToOne('r1', 'r2', 'ringing'));
+    expect(await repo.createPendingUpgrade(upgradeCall('early', 'ringing'))).toBeNull();
+    await liveOneToOne();
+    await callRepo.end('source', 'accepted', 'completed', NOW_ISO);
+    expect(await repo.createPendingUpgrade(upgradeCall('late', 'source'))).toBeNull();
+
+    expect(await repo.findLive()).toEqual([]);
+  });
+
   it('moves everyone over once the source ended in the same batch', async () => {
     await pendingUpgrade();
 
-    await db.batch([
-      db
-        .update(calls)
-        .set({ state: 'ended', endedAt: NOW_ISO, endReason: 'completed' })
-        .where(and(eq(calls.id, 'source'), repo.userFreeGuard('c'))),
-      ...upgrade(trio()),
-    ]);
+    await db.batch([endSource(), ...upgrade(trio())]);
 
     expect(await repo.findById('g')).toMatchObject({ state: 'active' });
     expect((await repo.activeParticipants('g')).map((row) => row.userId).sort()).toEqual(['a', 'b', 'c']);
     expect((await callRepo.findById('source'))!.state).toBe('ended');
   });
 
+  it('activates nothing when another end at the same instant came first', async () => {
+    await pendingUpgrade();
+    await db.batch([endSource(), db.update(calls).set({ lastHeartbeatAt: NOW_ISO }).where(eq(calls.id, 'source'))]);
+
+    await db.batch([endSource(), ...upgrade(trio())]);
+
+    expect((await repo.findById('g'))!.state).toBe('pending');
+    expect(await db.select().from(groupCallParticipants)).toEqual([]);
+  });
+
+  it('keeps the 1:1 when the pending call is no longer pending', async () => {
+    await pendingUpgrade();
+    await repo.end('g', 'cancelled', NOW_ISO, NOW);
+
+    await db.batch([endSource(repo.upgradeGuard({ groupCallId: 'g', sourceCallId: 'source', userIds: ['a', 'b'], inviteeId: 'c' })), ...upgrade(trio())]);
+
+    expect((await callRepo.findById('source'))!.state).toBe('accepted');
+    expect(await db.select().from(groupCallParticipants)).toEqual([]);
+  });
+
   it('keeps the 1:1 and the pending call when the invitee became busy', async () => {
     await pendingUpgrade();
     await callRepo.insertIfBothFree(oneToOne('c', 'd'));
 
-    await db.batch([
-      db
-        .update(calls)
-        .set({ state: 'ended', endedAt: NOW_ISO, endReason: 'completed' })
-        .where(and(eq(calls.id, 'source'), repo.userFreeGuard('c'))),
-      ...upgrade(trio()),
-    ]);
+    await db.batch([endSource(), ...upgrade(trio())]);
 
-    expect((await callRepo.findById('source'))!.state).toBe('ringing');
+    expect((await callRepo.findById('source'))!.state).toBe('accepted');
     expect((await repo.findById('g'))!.state).toBe('pending');
     expect(await db.select().from(groupCallParticipants)).toEqual([]);
   });
 
   it('does nothing when the source ended at another instant', async () => {
     await pendingUpgrade();
-    await callRepo.end('source', 'ringing', 'cancelled', iso(NOW - 1000));
+    await callRepo.end('source', 'accepted', 'completed', iso(NOW - 1000));
 
     await runBatch(upgrade(trio()));
 
@@ -537,7 +574,7 @@ describe('upgrading a 1:1 call', () => {
   it('adds nobody to a pending call that was cancelled', async () => {
     await pendingUpgrade();
     await repo.end('g', 'cancelled', NOW_ISO, NOW);
-    await callRepo.end('source', 'ringing', 'cancelled', NOW_ISO);
+    await callRepo.end('source', 'accepted', 'completed', NOW_ISO);
 
     await runBatch(upgrade(trio()));
 
@@ -547,7 +584,7 @@ describe('upgrading a 1:1 call', () => {
 
   it('never gives a second call to someone already busy elsewhere', async () => {
     await pendingUpgrade();
-    await callRepo.end('source', 'ringing', 'cancelled', NOW_ISO);
+    await callRepo.end('source', 'accepted', 'completed', NOW_ISO);
     await callRepo.insertIfBothFree(oneToOne('c', 'd'));
 
     await runBatch(upgrade(trio()));

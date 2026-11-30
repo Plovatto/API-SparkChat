@@ -298,14 +298,16 @@ logger.info(`Web Push: ${pushService.enabled ? 'enabled' : 'disabled (WEB_PUSH_*
 const callBudget = new CallBudget(realtimeQuota);
 const callRateLimiter = new CallRateLimiter();
 const groupCallRepository = new GroupCallRepository(db);
+const groupCallBridge = createGroupCallBridge(groupCallRepository, false);
 const callService = new CallService(io, callRepository, roomService, messageService, callBudget, callRateLimiter, turnProvider, {
   push: pushService,
-  groups: createGroupCallBridge(groupCallRepository, false),
+  groups: groupCallBridge,
 });
 const groupCallService = new GroupCallService(io, groupCallRepository, roomService, callService, callBudget, null, callRateLimiter, turnProvider, {
   enabled: false,
   push: pushService,
 });
+groupCallBridge.onCallEnded = (call) => groupCallService.onCallEnded(call);
 callService.startMaintenance();
 
 registerSocketHandlers(io, {

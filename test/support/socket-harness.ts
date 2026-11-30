@@ -101,6 +101,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
   const groupCallRepository = new GroupCallRepository(services.db);
   const groupsEnabled = options.groups?.enabled ?? false;
   const groupMedia = groupsEnabled ? new FakeGroupCallMedia(new SfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, clock) : null;
+  const groupBridge = options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupMedia !== null);
   const callService = new CallService(
     io,
     callRepository,
@@ -113,7 +114,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
       now: clock,
       push: pushService,
       ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }),
-      groups: options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupMedia !== null),
+      groups: groupBridge,
     },
   );
   const groupCallService = new GroupCallService(
@@ -127,6 +128,9 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     options.calls?.turnProvider ?? null,
     { enabled: groupsEnabled, now: clock, push: pushService },
   );
+  if (!options.calls?.groups) {
+    groupBridge.onCallEnded = (call) => groupCallService.onCallEnded(call);
+  }
   const transparency = options.transparency ? buildTransparency(services.db, services.userRepository, services.userService) : null;
   registerSocketHandlers(io, {
     userService: services.userService,

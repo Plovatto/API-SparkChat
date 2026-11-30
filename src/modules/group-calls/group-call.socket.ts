@@ -5,6 +5,7 @@ import {
   callIdSchema,
   createSequentialHandler,
   deviceSchema,
+  envelopeSchema,
   iceServerSchema,
   kindSchema,
   mediaStateSchema,
@@ -45,6 +46,12 @@ const keysPayloadSchema = z.object({
     .refine((envelopes) => new Set(envelopes.map((entry) => entry.to)).size === envelopes.length),
 });
 const topologyReadyPayloadSchema = z.object({ callId: callIdSchema, topology: z.enum(['direct', 'sfu']) });
+const invitePayloadSchema = z.object({
+  callId: callIdSchema.openapi({ description: 'Chamada em grupo particular em que quem convida está, ou a chamada 1:1 ativa dele' }),
+  inviteeId: z.string().trim().min(1),
+  envelope: envelopeSchema,
+  device: deviceSchema,
+});
 
 const originSchema = z.enum(['room', 'private']);
 const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
@@ -63,6 +70,8 @@ registerClientEvents('group-calls', {
   'group-call:keys': keysPayloadSchema,
   'group-call:topology-ready': topologyReadyPayloadSchema,
   'group-call:ice-servers': callIdPayloadSchema,
+  'group-call:invite': invitePayloadSchema,
+  'group-call:candidates': callIdPayloadSchema,
 });
 
 registerServerEvents(
@@ -77,6 +86,9 @@ registerServerEvents(
     'group-call:signal',
     'group-call:keys',
     'group-call:ice-servers-result',
+    'group-call:candidates-result',
+    'group-call:invite-update',
+    'group-call:upgraded',
   ],
   {
     'group-call:incoming': z.object({
@@ -116,6 +128,16 @@ registerServerEvents(
     'group-call:signal': relayedSignalSchema,
     'group-call:keys': z.object({ callId: callIdSchema, epoch: epochSchema, from: z.string(), envelope: keyEnvelopeSchema }),
     'group-call:ice-servers-result': z.object({ callId: callIdSchema, iceServers: z.array(iceServerSchema), expiresAt: z.string(), degrade: degradeSchema }),
+    'group-call:candidates-result': z.object({
+      callId: callIdSchema,
+      userIds: z.array(z.string()).openapi({ description: 'Contatos com conversa particular que podem ser convidados agora; quem não pode não aparece' }),
+    }),
+    'group-call:invite-update': z.object({
+      callId: callIdSchema.openapi({ description: 'Id da chamada em grupo; num convite feito a partir de uma chamada 1:1 é o id da chamada em grupo que ainda vai substituí-la' }),
+      inviteeId: z.string(),
+      outcome: z.enum(['ringing', 'accepted', 'declined', 'expired']),
+    }),
+    'group-call:upgraded': z.object({ fromCallId: callIdSchema, callId: callIdSchema }),
   },
 );
 
@@ -163,6 +185,17 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
 
   socket.on('group-call:topology-ready', (payload) => {
     handle('group-call:topology-ready', (actor) => groupCallService.topologyReady(actor, topologyReadyPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:invite', (payload) => {
+    handle('group-call:invite', (actor) => groupCallService.invite(actor, invitePayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:candidates', (payload) => {
+    handle('group-call:candidates', async (actor) => {
+      const callId = callIdPayloadSchema.parse(payload).callId;
+      socket.emit('group-call:candidates-result', { callId, userIds: await groupCallService.candidates(actor, callId) });
+    });
   });
 
   socket.on('group-call:ice-servers', (payload) => {

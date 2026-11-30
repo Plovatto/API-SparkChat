@@ -107,9 +107,9 @@ export function ids(state: GroupCallStatePayload | null): string[] {
   return state?.participants.map((participant) => participant.userId) ?? [];
 }
 
-export async function meterAt(h: Harness, bytes: number): Promise<void> {
+export async function meterAt(h: Harness, bytes: number, advanceMs = 61_000): Promise<void> {
   measured = bytes;
-  clock.now += 61_000;
+  clock.now += advanceMs;
   h.callBudget.invalidate();
   await h.callBudget.snapshot();
 }
