@@ -4,8 +4,7 @@ import '../../docs/zod-extend.js';
 import { AppError, errorPayload } from '../../lib/app-error.js';
 import type { ErrorCode } from '../../lib/error-catalog.js';
 import { callIdSchema, deviceSchema } from '../calls/index.js';
-import { MAX_LAYER_UPDATES_PER_REQUEST, MAX_PULLS_PER_REQUEST } from './group-call.media.js';
-import { MAX_SDP_LENGTH, type GroupCallMediaRoutes, type SfuActor } from './group-call.types.js';
+import { MAX_LAYER_UPDATES_PER_REQUEST, MAX_PULLS_PER_REQUEST, MAX_SDP_LENGTH, type GroupCallMediaRoutes, type SfuActor } from './group-call.types.js';
 import { SFU_MAX_TRACKS_PER_REQUEST } from './sfu-client.js';
 
 const MAX_PUBLISHED_TRACKS = 3;
@@ -19,7 +18,16 @@ const trackKindSchema = z.enum(['audio', 'camera', 'screen']);
 const layerSchema = z.enum(['high', 'low']).openapi({ description: 'Camada da câmera: high (720p até 4 pessoas, 360p de 5 a 8) ou low (360p ou 180p)' });
 const userIdSchema = z.string().min(1).max(64);
 
-export const sfuSessionRequestSchema = z.object({ device: deviceSchema }).strict().openapi('SfuSessionRequest');
+export const sfuSessionRequestSchema = z
+  .object({
+    device: deviceSchema,
+    restart: z
+      .literal(true)
+      .optional()
+      .openapi({ description: 'Fecha a sessão atual (e as faixas dela) e abre outra; use depois de uma falha da conexão WebRTC ou ao recarregar a aba' }),
+  })
+  .strict()
+  .openapi('SfuSessionRequest');
 
 export const sfuPublishRequestSchema = z
   .object({
@@ -111,7 +119,7 @@ function sfuHandler<S extends z.ZodType<{ device: string }>>(schema: S, run: (ac
 
 export function createGroupCallController(media: GroupCallMediaRoutes) {
   return {
-    openSession: sfuHandler(sfuSessionRequestSchema, (actor) => media.openSession(actor)),
+    openSession: sfuHandler(sfuSessionRequestSchema, (actor, body) => (body.restart ? media.openSession(actor, { restart: true }) : media.openSession(actor))),
     publish: sfuHandler(sfuPublishRequestSchema, (actor, body) => media.publish(actor, { sessionDescription: body.sessionDescription, tracks: body.tracks })),
     pull: sfuHandler(sfuPullRequestSchema, (actor, body) => media.pull(actor, { tracks: body.tracks.map(({ userId, kind, layer }) => ({ userId, kind, ...(layer ? { layer } : {}) })) })),
     renegotiate: sfuHandler(sfuRenegotiateRequestSchema, (actor, body) => media.renegotiate(actor, { sessionDescription: body.sessionDescription })),

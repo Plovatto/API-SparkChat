@@ -9,7 +9,7 @@ import { coverageFor, nextLeaseWindow, SFU_CLOSE_GRACE_MS, SFU_LEASE_MS, SfuLeas
 import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
 import { createTestDb } from './support/create-test-db.js';
 import { FakeSfu, SFU_ANSWER, SFU_OFFER } from './support/fake-sfu.js';
-import { offerOf, publishOf } from './support/sdp-fixture.js';
+import { offerOf, publishOf, SSRC_AUDIO_LEVEL } from './support/sdp-fixture.js';
 
 const START = Date.UTC(2026, 10, 30, 12, 0, 0);
 const GB = 1e9;
@@ -578,5 +578,90 @@ describe('group call media close and leases', () => {
     vi.spyOn(s.leases, 'grant').mockResolvedValue(false);
     await s.media.topUp(CALL);
     expect(leaseOf(await s.participantOf('bob'))?.window.coverage).toEqual({ audio: 1, video: 2 });
+  });
+});
+
+describe('group call media review fixes', () => {
+  it('applies the offer rules to a close offer and refuses ssrc-audio-level in an answer', async () => {
+    const s = await setup();
+    await withPublishers(s);
+    const sendingH264 = offerOf([{ mid: '0', kind: 'audio', direction: 'inactive' }, { mid: '5', kind: 'camera', codecs: ['H264/90000'], rids: null }]);
+    await expect(s.media.close(s.actor('bob'), { mids: ['0'], sessionDescription: sendingH264 })).rejects.toMatchObject({ code: 'groupCall.invalidSdp' });
+    const audioLevel = offerOf([{ mid: '0', kind: 'audio', direction: 'inactive', extmaps: [SSRC_AUDIO_LEVEL] }]);
+    await expect(s.media.close(s.actor('bob'), { mids: ['0'], sessionDescription: audioLevel })).rejects.toMatchObject({ code: 'groupCall.invalidSdp' });
+    expect(s.sfu.closes).toEqual([]);
+    const answer = { type: 'answer' as const, sdp: `v=0\r\na=extmap:1 ${SSRC_AUDIO_LEVEL}\r\n` };
+    await expect(s.media.renegotiate(s.actor('bob'), { sessionDescription: answer })).rejects.toMatchObject({ code: 'groupCall.invalidSdp' });
+    expect(s.sfu.renegotiations).toEqual([]);
+  });
+
+  it('restarts the session on request, closing the old one first', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'bob', kind: 'camera' }] });
+    const { sessionId } = await s.media.openSession(s.actor('alice'), { restart: true });
+    expect(sessionId).not.toBe(alice);
+    expect(s.sfu.forceClosed(alice)).toEqual(['100', '101']);
+    expect((await s.sessionRow(alice))?.closedAt).toBe(s.clock.now);
+    expect((await s.media.openSession(s.actor('alice'))).sessionId).toBe(sessionId);
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'audio' }] })).resolves.toMatchObject({
+      tracks: [{ mid: '100' }, { mid: '101' }],
+    });
+    expect(s.sfu.lastRemoteTracks()).toHaveLength(2);
+  });
+
+  it('restarts without an old session and needs a lease to restart', async () => {
+    const s = await setup();
+    expect(await s.media.openSession(s.actor('alice'), { restart: true })).toEqual({ sessionId: 'sfu-session-1' });
+    await s.repository.setLease('p-alice', null);
+    await expect(s.media.openSession(s.actor('alice'), { restart: true })).rejects.toMatchObject({ code: 'groupCall.leaseUnavailable' });
+    expect(s.sfu.closes).toEqual([]);
+  });
+
+  it('keeps counting pulls of an old session whose force close failed', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'audio' }] });
+    s.sfu.failNext('closeTracks');
+    const { sessionId } = await s.media.openSession(s.actor('alice'), { restart: true });
+    expect(sessionId).not.toBe(alice);
+    expect(await s.sessionRow(alice)).toMatchObject({ closedAt: null, closeRequestedAt: s.clock.now });
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(true);
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.leaseUnavailable' });
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] })).resolves.toMatchObject({ tracks: [{ userId: 'bob' }] });
+    const stale = (await s.tracksOf(alice)).map((track) => track.id);
+    await s.repository.markClosed(stale, s.clock.now);
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'audio' }] })).resolves.toMatchObject({
+      tracks: [{ userId: 'bob' }, { userId: 'carol' }],
+    });
+  });
+
+  it('lets only one of two concurrent pulls take the last coverage', async () => {
+    const s = await setup();
+    await withPublishers(s);
+    await s.lease('alice', { audio: 1, video: 3 });
+    const results = await Promise.allSettled([
+      s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] }),
+      s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }] }),
+    ]);
+    expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(results.find((result) => result.status === 'rejected')).toMatchObject({ reason: { code: 'groupCall.leaseUnavailable' } });
+    expect(s.sfu.remoteRequests).toHaveLength(1);
+  });
+
+  it('closes a track published while the participant was being removed', async () => {
+    const s = await setup();
+    const { sessionId } = await s.media.openSession(s.actor('alice'));
+    const release = s.sfu.hold('addLocalTracks');
+    const publishing = s.media.publish(s.actor('alice'), publishOf(['audio']));
+    await vi.waitFor(() => expect(s.sfu.count('addLocalTracks')).toBe(1));
+    const left = await s.repository.leave('p-alice', 'left', new Date(s.clock.now).toISOString());
+    const closing = s.media.closeParticipant(left!, { tail: false });
+    release();
+    await expect(publishing).resolves.toMatchObject({ tracks: [{ mid: '0', ok: true }] });
+    await closing;
+    expect(s.sfu.forceClosed(sessionId)).toEqual(['0']);
+    expect((await s.tracksOf(sessionId)).map((track) => track.closedAt)).toEqual([s.clock.now]);
+    expect((await s.sessionRow(sessionId))?.closedAt).toBe(s.clock.now);
   });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_SDP_LENGTH, type SfuTrackKind } from '@/modules/group-calls/group-call.types.js';
-import { assertPublishOffer, assertSessionDescription } from '@/modules/group-calls/sfu-sdp.js';
-import { offerOf, SSRC_AUDIO_LEVEL, type SectionOptions } from './support/sdp-fixture.js';
+import { assertAnswer, assertOffer, assertPublishOffer, assertSessionDescription } from '@/modules/group-calls/sfu-sdp.js';
+import { chromeEightPersonOffer, offerOf, SSRC_AUDIO_LEVEL, type SectionOptions } from './support/sdp-fixture.js';
 
 const INVALID = { code: 'groupCall.invalidSdp' };
 
@@ -95,5 +95,73 @@ describe('sfu publish offers', () => {
 
   it('rejects an answer used as a publish offer', () => {
     expect(() => assertPublishOffer({ ...offerOf([audio]), type: 'answer' }, [audio])).toThrow(expect.objectContaining(INVALID));
+  });
+
+  it('applies the offer rules to sections the request does not declare', () => {
+    rejects([audio, { mid: '5', kind: 'camera', codecs: ['H264/90000', 'VP8/90000'], rids: null }], [audio]);
+    rejects([audio, { mid: '5', kind: 'audio', media: 'application' }], [audio]);
+    rejects([audio, { mid: '5', kind: 'camera', rids: ['h', 'm'] }], [audio]);
+  });
+
+  it('accepts the realistic offer of an 8-person call from a browser', () => {
+    const offer = chromeEightPersonOffer();
+    expect(offer.sdp.length).toBeGreaterThan(32 * 1024);
+    expect(offer.sdp.length).toBeLessThanOrEqual(MAX_SDP_LENGTH);
+    expect(() => assertPublishOffer(offer, [audio, camera, screen])).not.toThrow();
+  });
+});
+
+describe('sfu offers sent outside a publish', () => {
+  const pass = (sections: SectionOptions[], extra: string[] = []) => expect(() => assertOffer(offerOf(sections, extra))).not.toThrow();
+  const fail = (sections: SectionOptions[], extra: string[] = []) => expect(() => assertOffer(offerOf(sections, extra))).toThrow(expect.objectContaining(INVALID));
+
+  it('accepts sending VP8 and opus sections and receive-only sections with any codec', () => {
+    pass([audio, camera, screen, { mid: '3', kind: 'camera', direction: 'recvonly', rids: null, codecs: ['H264/90000'] }, { mid: '4', kind: 'audio', direction: 'inactive', codecs: ['PCMU/8000'] }]);
+    pass([{ ...audio, codecs: ['opus/48000'] }]);
+  });
+
+  it('refuses ssrc-audio-level anywhere, even in a receive-only section', () => {
+    fail([{ mid: '3', kind: 'audio', direction: 'recvonly', extmaps: [SSRC_AUDIO_LEVEL] }]);
+    fail([audio], [`a=extmap:4 ${SSRC_AUDIO_LEVEL}`]);
+  });
+
+  it('refuses a sending section whose first codec is not exactly VP8 or opus', () => {
+    fail([{ mid: '0', kind: 'camera', codecs: ['H264/90000', 'VP8/90000'], rids: null }]);
+    fail([{ mid: '0', kind: 'camera', codecs: ['VP8/900000'], rids: null }]);
+    fail([{ mid: '0', kind: 'camera', codecs: ['VP8X/90000'], rids: null }]);
+    fail([{ mid: '0', kind: 'audio', codecs: ['opus/48000/3'] }]);
+    fail([{ mid: '0', kind: 'audio', codecs: ['opus/480000/2'] }]);
+    fail([{ mid: '0', kind: 'audio', direction: 'sendrecv', codecs: ['PCMU/8000'] }]);
+  });
+
+  it('treats a section without a direction as sending and refuses several directions', () => {
+    fail([{ mid: '0', kind: 'camera', direction: 'mid-less', codecs: ['H264/90000'], rids: null }]);
+    pass([{ mid: '0', kind: 'camera', direction: 'mid-less', rids: null }]);
+    fail([{ mid: '0', kind: 'audio', direction: 'recvonly\r\na=sendonly', codecs: ['PCMU/8000'] }]);
+  });
+
+  it('refuses simulcast outside video and rids other than h and l', () => {
+    fail([{ mid: '0', kind: 'audio', rids: ['h', 'l'] }]);
+    fail([{ mid: '0', kind: 'camera', rids: ['h', 'x'] }]);
+    fail([{ mid: '0', kind: 'camera', rids: ['h', 'h'] }]);
+    fail([{ mid: '0', kind: 'camera', rids: ['h', 'l'], simulcast: 'send h;l recv l' }]);
+    pass([{ mid: '0', kind: 'screen', rids: ['h'] }]);
+  });
+
+  it('refuses media other than audio and video', () => {
+    fail([audio, { mid: '9', kind: 'audio', media: 'application', direction: 'recvonly' }]);
+  });
+
+  it('refuses repeated payload types and bare carriage returns', () => {
+    const repeated = offerOf([{ ...audio, codecs: ['opus/48000/2', 'opus/48000/2'] }]).sdp.replace('a=rtpmap:97 opus/48000/2', 'a=rtpmap:96 PCMU/8000');
+    expect(() => assertOffer({ type: 'offer', sdp: repeated })).toThrow(expect.objectContaining(INVALID));
+    expect(() => assertOffer({ type: 'offer', sdp: offerOf([audio]).sdp.replace('a=mid:0\r\n', 'a=mid:0\ra=extmap:9 x\r\n') })).toThrow(expect.objectContaining(INVALID));
+    expect(() => assertSessionDescription({ type: 'answer', sdp: 'v=0\rs=-' }, 'answer')).toThrow(expect.objectContaining(INVALID));
+  });
+
+  it('checks answers for type, size and ssrc-audio-level', () => {
+    expect(() => assertAnswer({ type: 'answer', sdp: 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n' })).not.toThrow();
+    expect(() => assertAnswer({ type: 'answer', sdp: `v=0\r\na=extmap:1 ${SSRC_AUDIO_LEVEL}\r\n` })).toThrow(expect.objectContaining(INVALID));
+    expect(() => assertAnswer({ type: 'offer', sdp: 'v=0\r\n' })).toThrow(expect.objectContaining(INVALID));
   });
 });

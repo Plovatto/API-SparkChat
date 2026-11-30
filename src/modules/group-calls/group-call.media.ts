@@ -7,6 +7,8 @@ import type { QuotaLevel } from '../realtime-quota/index.js';
 import { leaseOf, type GroupCallRepository } from './group-call.repository.js';
 import {
   CAMERA_RIDS,
+  MAX_LAYER_UPDATES_PER_REQUEST,
+  MAX_PULLS_PER_REQUEST,
   type GroupCallMediaControl,
   type GroupCallMediaRoutes,
   type GroupCallRecord,
@@ -28,10 +30,7 @@ import {
 } from './group-call.types.js';
 import { SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
 import { coverageFor, planLease, videoAllowed, type AdmissionPurpose, type LeaseCoverage, type SfuLeases } from './sfu-lease.js';
-import { assertPublishOffer, assertSessionDescription } from './sfu-sdp.js';
-
-export const MAX_PULLS_PER_REQUEST = 16;
-export const MAX_LAYER_UPDATES_PER_REQUEST = 16;
+import { assertAnswer, assertOffer, assertPublishOffer } from './sfu-sdp.js';
 
 const SFU_TOPOLOGIES = new Set<GroupTopology>(['sfu', 'to-direct']);
 const VIDEO_KINDS = new Set<SfuTrackKind>(['camera', 'screen']);
@@ -97,11 +96,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     this.now = options.now ?? Date.now;
   }
 
-  openSession(actor: SfuActor): Promise<{ sessionId: string }> {
+  openSession(actor: SfuActor, input: { restart?: boolean } = {}): Promise<{ sessionId: string }> {
     return this.authorised(actor, true, async ({ call, participant }) => {
       const open = await this.repository.openSessionFor(participant.id);
-      if (open) {
+      if (open && !input.restart) {
         return { sessionId: open.id };
+      }
+      if (open) {
+        await this.closeSession(open);
       }
       const sessionId = await this.provider(() => this.sfu.newSession());
       await this.repository.insertSession({ id: sessionId, callId: call.id, participantId: participant.id, userId: participant.userId, createdAt: this.now() });
@@ -169,7 +171,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         }
         pulls.push({ item, source, rid: item.kind === 'camera' ? cameraRid(level, item.layer) : null });
       }
-      this.requireCoverage(participant, await this.repository.openPullCounts(session.id), videoCount(pulls.map((pull) => pull.item.kind)));
+      this.requireCoverage(participant, await this.repository.openPullCounts(participant.id), videoCount(pulls.map((pull) => pull.item.kind)));
       const response = await this.provider(() =>
         this.sfu.addRemoteTracks(
           session.id,
@@ -201,7 +203,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
 
   renegotiate(actor: SfuActor, input: { sessionDescription: SessionDescription }): Promise<void> {
     return this.authorised(actor, false, async ({ participant }) => {
-      assertSessionDescription(input.sessionDescription, 'answer');
+      assertAnswer(input.sessionDescription);
       const session = await this.requireSession(participant);
       await this.provider(() => this.sfu.renegotiate(session.id, input.sessionDescription));
     });
@@ -214,7 +216,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         throw invalidPayload();
       }
       if (input.sessionDescription) {
-        assertSessionDescription(input.sessionDescription, 'offer');
+        assertOffer(input.sessionDescription);
       }
       const offer = input.sessionDescription;
       const session = await this.requireSession(participant);

@@ -10,7 +10,7 @@ import { AppError } from '@/lib/app-error.js';
 import type { ErrorCode } from '@/lib/error-catalog.js';
 import { buildTestApp } from './support/build-test-app.js';
 import { FakeSfu } from './support/fake-sfu.js';
-import { publishOf } from './support/sdp-fixture.js';
+import { chromeEightPersonOffer, publishOf } from './support/sdp-fixture.js';
 import { createDeviceKey, login, loginWith, signedHeaders, type DeviceKey, type TestApp } from './support/signed-session.js';
 import { measuring } from './support/usage-meter.js';
 import { TEST_V2_SIGNUP } from './support/test-constants.js';
@@ -197,7 +197,9 @@ describe('group call sfu routes', () => {
     expect((await post('close', { device: DEVICE, mids: ['0'] })).body).toEqual({ requiresImmediateRenegotiation: false });
     expect((await post('layers', { device: DEVICE, tracks: [{ mid: '100', layer: 'high' }] })).status).toBe(204);
 
-    expect(media.openSession).toHaveBeenCalledWith(actor);
+    expect((await post('session', { device: DEVICE, restart: true })).status).toBe(200);
+    expect(media.openSession).toHaveBeenNthCalledWith(1, actor);
+    expect(media.openSession).toHaveBeenNthCalledWith(2, actor, { restart: true });
     expect(media.publish).toHaveBeenCalledWith(actor, offer);
     expect(media.pull).toHaveBeenCalledWith(actor, { tracks: [{ userId: 'u2', kind: 'camera', layer: 'low' }] });
     expect(media.renegotiate).toHaveBeenCalledWith(actor, { sessionDescription: answer });
@@ -211,6 +213,7 @@ describe('group call sfu routes', () => {
     const responses = await Promise.all([
       post('session', {}),
       post('session', { device: 'short' }),
+      post('session', { device: DEVICE, restart: false }),
       post('publish', { device: DEVICE, ...publishOf(['audio']), tracks: [] }),
       post('publish', { device: DEVICE, sessionDescription: { type: 'offer', sdp: 'v=0' }, tracks: [{ mid: '0', kind: 'microphone' }] }),
       post('pull', { device: DEVICE, tracks: tooMany }),
@@ -219,8 +222,20 @@ describe('group call sfu routes', () => {
       post('layers', { device: DEVICE, tracks: [{ mid: '1', layer: 'medium' }] }),
       post('renegotiate', { device: DEVICE, sessionDescription: { type: 'answer', sdp: 'v=0', extra: 1 } }),
     ]);
-    expect(responses.map((response) => response.status)).toEqual(Array.from({ length: 9 }, () => 400));
+    expect(responses.map((response) => response.status)).toEqual(Array.from({ length: 10 }, () => 400));
     expect(Object.values(media).every((operation) => operation.mock.calls.length === 0)).toBe(true);
+  });
+
+  it('accepts the realistic publish offer of an 8-person browser call', async () => {
+    const { post, media } = await setupWithStub();
+    const tracks = [
+      { mid: '0', kind: 'audio' },
+      { mid: '1', kind: 'camera' },
+      { mid: '2', kind: 'screen' },
+    ];
+    const response = await post('publish', { device: DEVICE, sessionDescription: chromeEightPersonOffer(), tracks });
+    expect(response.status).toBe(200);
+    expect(media.publish.mock.calls[0]?.[1].sessionDescription.sdp).toBe(chromeEightPersonOffer().sdp);
   });
 
   it('lists every sfu route in the OpenAPI document under Group calls', async () => {

@@ -112,7 +112,7 @@ describe('group call constants', () => {
       DIRECT_RETRY_MS: 120_000,
       GROUP_HEARTBEAT_LIVENESS_MS: 180_000,
       MAX_KEY_ENVELOPE_LENGTH: 2048,
-      MAX_SDP_LENGTH: 32_768,
+      MAX_SDP_LENGTH: 65_536,
     });
   });
 });

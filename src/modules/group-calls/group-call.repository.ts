@@ -473,12 +473,20 @@ export class GroupCallRepository implements SfuUsageSource {
     return rows.map(toTrackRecord);
   }
 
-  async openPullCounts(sessionId: string): Promise<LeaseCoverage> {
+  async openPullCounts(participantId: string): Promise<LeaseCoverage> {
     const rows = await this.db
       .select({ kind: groupCallTracks.kind, count: sql<number>`COUNT(*)` })
       .from(groupCallTracks)
+      .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
       .leftJoin(sourceTracks, eq(sourceTracks.id, groupCallTracks.sourceTrackId))
-      .where(and(eq(groupCallTracks.sessionId, sessionId), eq(groupCallTracks.direction, 'pull'), isNull(groupCallTracks.closedAt), isNull(sourceTracks.closedAt)))
+      .where(
+        and(
+          eq(groupCallSfuSessions.participantId, participantId),
+          eq(groupCallTracks.direction, 'pull'),
+          isNull(groupCallTracks.closedAt),
+          isNull(sourceTracks.closedAt),
+        ),
+      )
       .groupBy(groupCallTracks.kind);
     return rows.reduce<LeaseCoverage>(
       (coverage, row) =>

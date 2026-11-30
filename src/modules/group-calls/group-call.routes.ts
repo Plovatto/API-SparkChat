@@ -56,7 +56,7 @@ function json(description: string, schema: z.ZodType) {
   return { 200: { description, content: { 'application/json': { schema } } } };
 }
 
-registerSfuPath('session', 'Abre (ou devolve) a sessão SFU deste participante; exige cobertura de mídia', sfuSessionRequestSchema, json('Sessão SFU', sfuSessionResponseSchema));
+registerSfuPath('session', 'Abre (ou devolve) a sessão SFU deste participante; com restart, fecha a atual e abre outra. Exige cobertura de mídia', sfuSessionRequestSchema, json('Sessão SFU', sfuSessionResponseSchema));
 registerSfuPath(
   'publish',
   'Publica até 3 faixas (áudio, câmera com simulcast h/l, tela sem simulcast); os nomes das faixas são gerados pelo servidor',

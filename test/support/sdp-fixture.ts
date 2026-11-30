@@ -40,6 +40,99 @@ export function offerOf(sections: SectionOptions[], extra: string[] = []): Sessi
   return { type: 'offer', sdp: `${[...HEADER, ...extra, ...sections.flatMap(sectionLines)].join('\r\n')}\r\n` };
 }
 
+const CHROME_VIDEO_CODECS: [number, string, string | null][] = [
+  [96, 'VP8/90000', null],
+  [97, 'rtx/90000', 'apt=96'],
+  [98, 'VP9/90000', 'profile-id=0'],
+  [99, 'rtx/90000', 'apt=98'],
+  [100, 'VP9/90000', 'profile-id=2'],
+  [101, 'rtx/90000', 'apt=100'],
+  [102, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f'],
+  [103, 'rtx/90000', 'apt=102'],
+  [104, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f'],
+  [105, 'rtx/90000', 'apt=104'],
+  [106, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f'],
+  [107, 'rtx/90000', 'apt=106'],
+  [108, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f'],
+  [109, 'rtx/90000', 'apt=108'],
+  [127, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f'],
+  [125, 'rtx/90000', 'apt=127'],
+  [39, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f'],
+  [40, 'rtx/90000', 'apt=39'],
+  [45, 'AV1/90000', 'level-idx=5;profile=0;tier=0'],
+  [46, 'rtx/90000', 'apt=45'],
+  [112, 'H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f'],
+  [113, 'rtx/90000', 'apt=112'],
+  [116, 'red/90000', null],
+  [117, 'rtx/90000', 'apt=116'],
+  [118, 'ulpfec/90000', null],
+];
+const CHROME_AUDIO_CODECS: [number, string, string | null][] = [
+  [111, 'opus/48000/2', 'minptime=10;useinbandfec=1'],
+  [63, 'red/48000/2', '111/111'],
+  [9, 'G722/8000', null],
+  [0, 'PCMU/8000', null],
+  [8, 'PCMA/8000', null],
+  [13, 'CN/8000', null],
+  [110, 'telephone-event/48000', null],
+  [126, 'telephone-event/8000', null],
+];
+const CHROME_VIDEO_EXTMAPS = [
+  'urn:ietf:params:rtp-hdrext:toffset',
+  ABS_SEND_TIME,
+  'urn:3gpp:video-orientation',
+  'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+  'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay',
+  'http://www.webrtc.org/experiments/rtp-hdrext/video-content-type',
+  'http://www.webrtc.org/experiments/rtp-hdrext/video-timing',
+  'http://www.webrtc.org/experiments/rtp-hdrext/color-space',
+  'urn:ietf:params:rtp-hdrext:sdes:mid',
+  'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+  'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
+];
+const CHROME_AUDIO_EXTMAPS = [ABS_SEND_TIME, 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01', 'urn:ietf:params:rtp-hdrext:sdes:mid'];
+
+function chromeSection(mid: number, media: 'audio' | 'video', direction: string, simulcast: boolean): string[] {
+  const codecs = media === 'audio' ? CHROME_AUDIO_CODECS : CHROME_VIDEO_CODECS;
+  const feedback = media === 'audio' ? ['transport-cc'] : ['goog-remb', 'transport-cc', 'ccm fir', 'nack', 'nack pli'];
+  const sending = direction !== 'recvonly';
+  return [
+    `m=${media} 9 UDP/TLS/RTP/SAVPF ${codecs.map(([payloadType]) => payloadType).join(' ')}`,
+    'c=IN IP4 0.0.0.0',
+    'a=rtcp:9 IN IP4 0.0.0.0',
+    'a=ice-ufrag:Zx9q',
+    'a=ice-pwd:Qm1u9VZ7XbEoE4BUdG1aDxPu',
+    'a=ice-options:trickle',
+    'a=fingerprint:sha-256 6B:8B:F0:65:5F:78:E2:51:3B:AC:6F:F3:3F:46:1B:35:DC:B8:5F:64:1A:24:C2:43:F0:A1:58:D0:A1:2C:19:08',
+    'a=setup:actpass',
+    `a=mid:${mid}`,
+    ...(media === 'audio' ? CHROME_AUDIO_EXTMAPS : CHROME_VIDEO_EXTMAPS).map((uri, index) => `a=extmap:${index + 1} ${uri}`),
+    `a=${direction}`,
+    ...(sending ? [`a=msid:7d3c0c4e-4bb4-4a6a-9b39-5f1f4f0d6a${mid} 1f0e6c1e-9b55-4f0f-8e0a-3a2d4c5b6e${mid}`] : []),
+    'a=rtcp-mux',
+    ...(media === 'video' ? ['a=rtcp-rsize'] : []),
+    ...codecs.flatMap(([payloadType, codec, fmtp]) => [
+      `a=rtpmap:${payloadType} ${codec}`,
+      ...(codec.startsWith('rtx') || codec.startsWith('red') || codec.startsWith('ulpfec') ? [] : feedback.map((value) => `a=rtcp-fb:${payloadType} ${value}`)),
+      ...(fmtp ? [`a=fmtp:${payloadType} ${fmtp}`] : []),
+    ]),
+    ...(simulcast ? ['a=rid:h send', 'a=rid:l send', 'a=simulcast:send h;l'] : []),
+    ...(sending && !simulcast ? [`a=ssrc-group:FID 3735928559 ${3735928560 + mid}`, `a=ssrc:3735928559 cname:Sp4rkCh4tCn4me12`, `a=ssrc:${3735928560 + mid} cname:Sp4rkCh4tCn4me12`] : []),
+  ];
+}
+
+export function chromeEightPersonOffer(): SessionDescription {
+  const sections = [
+    chromeSection(0, 'audio', 'sendonly', false),
+    chromeSection(1, 'video', 'sendonly', true),
+    chromeSection(2, 'video', 'sendonly', false),
+    ...Array.from({ length: 7 }, (_, index) => chromeSection(3 + index, 'audio', 'recvonly', false)),
+    ...Array.from({ length: 8 }, (_, index) => chromeSection(10 + index, 'video', 'recvonly', false)),
+  ];
+  const header = [...HEADER.slice(0, 4), `a=group:BUNDLE ${Array.from({ length: 18 }, (_, index) => index).join(' ')}`, 'a=extmap-allow-mixed', 'a=msid-semantic: WMS 7d3c0c4e'];
+  return { type: 'offer', sdp: `${[...header, ...sections.flat()].join('\r\n')}\r\n` };
+}
+
 export function publishOf(kinds: SfuTrackKind[]): { sessionDescription: SessionDescription; tracks: { mid: string; kind: SfuTrackKind }[] } {
   const tracks = kinds.map((kind, index) => ({ mid: String(index), kind }));
   return { sessionDescription: offerOf(tracks), tracks };

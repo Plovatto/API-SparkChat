@@ -20,7 +20,9 @@ export const MIGRATION_TIMEOUT_MS = 45_000;
 export const DIRECT_RETRY_MS = 120_000;
 export const GROUP_HEARTBEAT_LIVENESS_MS = HEARTBEAT_TIMEOUT_MS;
 export const MAX_KEY_ENVELOPE_LENGTH = 2048;
-export const MAX_SDP_LENGTH = 32 * 1024;
+export const MAX_SDP_LENGTH = 64 * 1024;
+export const MAX_PULLS_PER_REQUEST = 16;
+export const MAX_LAYER_UPDATES_PER_REQUEST = 16;
 
 export type GroupCallOrigin = 'room' | 'private';
 
@@ -115,7 +117,7 @@ export interface SfuNegotiation {
 }
 
 export interface GroupCallMediaRoutes {
-  openSession(actor: SfuActor): Promise<{ sessionId: string }>;
+  openSession(actor: SfuActor, input?: { restart?: boolean }): Promise<{ sessionId: string }>;
   publish(
     actor: SfuActor,
     input: { sessionDescription: SessionDescription; tracks: SfuPublishTrack[] },
