@@ -50,7 +50,8 @@ function stepReturning(state: TopologyState, event: TopologyEvent): TopologyStep
 }
 
 function stepMigrating(state: TopologyState, event: TopologyEvent): TopologyStep {
-  if (event.type === 'tick' && state.migrationStartedAt !== null && event.now - state.migrationStartedAt >= MIGRATION_TIMEOUT_MS) {
+  if (event.type === 'participants') return movedTo(onSfu(event.now + DIRECT_RETURN_DELAY_MS));
+  if (event.type === 'tick'&& state.migrationStartedAt !== null && event.now - state.migrationStartedAt >= MIGRATION_TIMEOUT_MS) {
     return movedTo(onSfu(event.now + DIRECT_RETRY_MS));
   }
   const ready = state.ready.filter((userId) => event.active.includes(userId));

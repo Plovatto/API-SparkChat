@@ -94,9 +94,32 @@ describe('group call topology', () => {
     expect(step(toDirectAt(0, ['a']), ready('c', ['b', 'c'])).state).toEqual(toDirectAt(0, ['c']));
   });
 
-  it('keeps migrating while the same 2 remain and the timeout has not passed', () => {
+  it('keeps migrating on a tick before the timeout', () => {
     expect(step(toDirect, tick(['a', 'b'], 44_999))).toMatchObject({ state: toDirect, changed: false });
-    expect(step(toDirect, participants(['a', 'b'], 1))).toMatchObject({ state: toDirect, changed: false });
+  });
+
+  it('restarts the return countdown when membership changes during a migration', () => {
+    expect(step(toDirectAt(0, ['a']), participants(['a', 'b'], 10_000))).toEqual({
+      state: { topology: 'sfu', directAt: 40_000, migrationStartedAt: null, ready: [] },
+      changed: true,
+      closeSfu: false,
+      needsLeases: false,
+    });
+  });
+
+  it('does not carry the readiness of a staying member across a swap', () => {
+    const swapped = step(toDirectAt(0, ['a']), participants(['a', 'c'], 10_000)).state;
+    expect(swapped).toEqual({ topology: 'sfu', directAt: 40_000, migrationStartedAt: null, ready: [] });
+    expect(step(swapped, ready('c', ['a', 'c'], 11_000))).toMatchObject({ state: swapped, closeSfu: false });
+    const migrating = step(swapped, tick(['a', 'c'], 40_000)).state;
+    expect(step(migrating, ready('c', ['a', 'c'], 41_000))).toMatchObject({
+      state: { topology: 'to-direct', ready: ['c'] },
+      closeSfu: false,
+    });
+  });
+
+  it('accepts a ready that arrives after the timeout but before any tick', () => {
+    expect(step(toDirectAt(0, ['a']), ready('b', ['a', 'b'], 46_000))).toMatchObject({ state: direct, closeSfu: true });
   });
 
   it('retries in 2 min after a failed migration', () => {
