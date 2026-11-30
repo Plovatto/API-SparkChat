@@ -1,4 +1,6 @@
+import { and, eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { groupCallInvites } from '@/database/schema.js';
 import type { CallEndReason, CallState } from '@/modules/calls/call.types.js';
 import type { GroupCallIncomingPayload } from '@/modules/group-calls/group-call.events.js';
 import {
@@ -361,5 +363,102 @@ describe('upgrading a live 1:1 call', () => {
     await join(erin, roomCallId);
     await h.groupCallService.onUserBlocked(dave.id, erin.id);
     expect((await liveRows(h, roomCallId)).map((row) => row.userId).sort()).toEqual([dave.id, erin.id].sort());
+  });
+});
+
+async function inviteStates(h: Harness, callId: string, inviteeId: string): Promise<string[]> {
+  const rows = await h.db.select().from(groupCallInvites).where(and(eq(groupCallInvites.callId, callId), eq(groupCallInvites.inviteeId, inviteeId)));
+  return rows.map((row) => row.state);
+}
+
+describe('upgrade and invite review fixes', () => {
+  it('removes without a reason and cancels the ring when a block lands during the upgrade write', async () => {
+    const h = await setup();
+    const { alice, bob, carol, oneToOneId } = await upgradeScene(h);
+    const { callId } = await invite(alice, oneToOneId, carol);
+    const carolTab = await tab(h, carol);
+    const realEnd = h.callRepository.end.bind(h.callRepository);
+    vi.spyOn(h.callRepository, 'end').mockImplementationOnce(async (...args) => {
+      const ended = await realEnd(...args);
+      await h.roomService.blockUser(await privateRoom(h, bob, carol), bob.id, carol.id);
+      return ended;
+    });
+    const left = waitForEvent(carol.client, 'group-call:left');
+    const ringEnded = waitForEvent(carolTab, 'group-call:ring-ended');
+
+    expect((await errorOf(carol.client, 'group-call:join', { callId, device: carol.device })).code).toBe('groupCall.inviteRefused');
+    expect(await left).toEqual({ callId, reason: 'removed' });
+    expect(await ringEnded).toEqual({ callId });
+    expect(await inviteStates(h, callId, carol.id)).toEqual(['cancelled']);
+    expect((await liveRows(h, callId)).map((row) => row.userId).sort()).toEqual([alice.id, bob.id].sort());
+  });
+
+  it('removes without a reason and cancels the ring when a block lands during a join write', async () => {
+    const h = await setup();
+    const { alice, carol, callId } = await upgraded(h);
+    const dave = await member(h, 'Daveo');
+    await privateRoom(h, carol, dave);
+    await invite(carol, callId, dave);
+    const realJoin = h.groupCallRepository.join.bind(h.groupCallRepository);
+    vi.spyOn(h.groupCallRepository, 'join').mockImplementationOnce(async (...args) => {
+      const outcome = await realJoin(...args);
+      await h.roomService.blockUser(await privateRoom(h, alice, dave), dave.id, alice.id);
+      return outcome;
+    });
+    const left = waitForEvent(dave.client, 'group-call:left');
+
+    expect((await errorOf(dave.client, 'group-call:join', { callId, device: dave.device })).code).toBe('groupCall.inviteRefused');
+    expect(await left).toEqual({ callId, reason: 'removed' });
+    expect(await inviteStates(h, callId, dave.id)).toEqual(['cancelled']);
+    expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(dave.id);
+  });
+
+  it('upgrades a 1:1 that became active between the read and the batch', async () => {
+    const h = await setup();
+    const { bob, carol, oneToOneId, alice } = await upgradeScene(h);
+    const { callId } = await invite(alice, oneToOneId, carol);
+    expect(await stateOfCall(h, oneToOneId)).toBe('accepted');
+    const realEnd = h.callRepository.end.bind(h.callRepository);
+    vi.spyOn(h.callRepository, 'end').mockImplementationOnce(async (...args) => {
+      await h.callRepository.markActive(oneToOneId);
+      return realEnd(...args);
+    });
+    const bobUpgraded = waitForEvent(bob.client, 'group-call:upgraded');
+
+    await join(carol, callId);
+
+    expect(await bobUpgraded).toEqual({ fromCallId: oneToOneId, callId });
+    expect(await stateOfCall(h, oneToOneId)).toBe('ended');
+    expect((await liveRows(h, callId)).map((row) => row.userId).sort()).toEqual([alice.id, bob.id, carol.id].sort());
+  });
+
+  it.each([
+    ['refused', { granted: false, leases: new Map() }],
+    ['partial', { granted: true, leases: new Map() }],
+  ])('keeps the 1:1 when available() passes but the lease grant is %s', async (_label, result) => {
+    const h = await setup();
+    const { alice, carol, oneToOneId } = await upgradeScene(h);
+    const { callId } = await invite(alice, oneToOneId, carol);
+    const grant = vi.spyOn(media(h), 'grantLeases').mockResolvedValueOnce(result);
+
+    expect((await errorOf(carol.client, 'group-call:join', { callId, device: carol.device })).code).toBe('groupCall.unavailable');
+    expect(grant).toHaveBeenCalledOnce();
+    expect(LIVE_STATES).toContain(await stateOfCall(h, oneToOneId));
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'pending' });
+    expect(await liveRows(h, callId)).toEqual([]);
+  });
+
+  it('reads no group call data when a 1:1 ends with group calls off', async () => {
+    const h = await setup({ enabled: false });
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const oneToOneId = await oneToOne(alice, bob, await privateRoom(h, alice, bob));
+    const lookup = vi.spyOn(h.groupCallRepository, 'findLiveBySource');
+    const ended = waitForEvent(bob.client, 'call:ended');
+
+    alice.client.emit('call:hangup', { callId: oneToOneId });
+
+    await ended;
+    await settle();
+    expect(lookup).not.toHaveBeenCalled();
   });
 });

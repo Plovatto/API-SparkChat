@@ -139,8 +139,9 @@ export class CallRepository {
     return rows.length > 0;
   }
 
-  async end(id: string, fromState: CallState, reason: CallEndReason, endedAtIso: string, options: EndOptions = {}): Promise<CallRecord | null> {
-    const endable = and(eq(calls.id, id), eq(calls.state, fromState), options.guard);
+  async end(id: string, fromState: CallState | CallState[], reason: CallEndReason, endedAtIso: string, options: EndOptions = {}): Promise<CallRecord | null> {
+    const fromStates = Array.isArray(fromState) ? fromState : [fromState];
+    const endable = and(eq(calls.id, id), inArray(calls.state, fromStates), options.guard);
     const usageStatement = this.db.run(sql`
       INSERT INTO call_usage (month, estimated_bytes)
       SELECT substr(${endedAtIso}, 1, 7),

@@ -23,8 +23,10 @@ export function peerRoleOf(role: CallRole): CallRole {
   return role === 'caller' ? 'callee' : 'caller';
 }
 
+export const LIVE_CALL_STATES: CallState[] = ['accepted', 'active'];
+
 export function isLiveState(state: CallState): boolean {
-  return state === 'accepted' || state === 'active';
+  return LIVE_CALL_STATES.includes(state);
 }
 
 export function transition(state: CallState, event: CallEvent): CallTransition | null {

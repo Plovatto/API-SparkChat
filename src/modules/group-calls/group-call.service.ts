@@ -243,6 +243,9 @@ export class GroupCallService {
   }
 
   onCallEnded(call: CallRecord): void {
+    if (!this.isEnabled()) {
+      return;
+    }
     this.cancelUpgrade(call.id).catch((err: unknown) => {
       logger.error({ err, callId: call.id }, 'Failed to cancel a pending group call upgrade');
     });
@@ -537,12 +540,20 @@ export class GroupCallService {
     }
   }
 
-  private async removeNonMember(callId: string, userId: string, reason: GroupCallLeftReason = 'removed'): Promise<void> {
+  private async removeNonMember(callId: string, userId: string): Promise<void> {
     const call = await this.repository.findById(callId);
     const participant = call ? await this.participantOf(callId, userId) : null;
     if (call && participant) {
-      await this.removeParticipant(call, participant, reason);
+      await this.removeParticipant(call, participant, 'removed');
     }
+  }
+
+  private async refuseJoined(callId: string, userId: string, inviteId: string | null): Promise<never> {
+    await this.removeNonMember(callId, userId);
+    if (inviteId !== null && (await this.repository.settleInvite(inviteId, 'cancelled'))) {
+      this.endRing(callId, userId, 'cancelled');
+    }
+    throw AppError.of('groupCall.inviteRefused');
   }
 
   private async admit(call: GroupCallRecord, participants: GroupParticipantRecord[], actor: CallActor, device: string, authSessionId: string): Promise<void> {
@@ -577,8 +588,7 @@ export class GroupCallService {
     this.forgetRelays(call.id);
     await this.advanceTopology(call, { type: 'participants', active: [...userIdsOf(participants), actor.userId], now: nowMs });
     if (call.origin === 'private' && !(invite && (await this.mayStillJoin(call, invite.inviterId, actor.userId)))) {
-      await this.removeNonMember(call.id, actor.userId, 'blocked');
-      throw AppError.of('groupCall.inviteRefused');
+      await this.refuseJoined(call.id, actor.userId, invite?.id ?? null);
     }
     if (invite && (await this.repository.settleInvite(invite.id, 'accepted'))) {
       this.endRing(call.id, actor.userId, 'answered', actor.socketId);
@@ -649,8 +659,7 @@ export class GroupCallService {
     const participants = await this.repository.activeParticipants(callId);
     await this.advanceTopology(call, { type: 'participants', active: userIdsOf(participants), now: nowMs });
     if (!(await this.mayStillJoin(call, inviterId, actor.userId))) {
-      await this.removeNonMember(callId, actor.userId, 'blocked');
-      throw AppError.of('groupCall.inviteRefused');
+      await this.refuseJoined(callId, actor.userId, inviteId);
     }
     if (await this.repository.settleInvite(inviteId, 'accepted')) {
       this.endRing(callId, actor.userId, 'answered', actor.socketId);

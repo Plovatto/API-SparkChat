@@ -13,7 +13,7 @@ import type { CallMediaState, CallServerToClientEvents, CallStatePayload } from 
 import { CallDeclineTokens } from './call-decline-token.js';
 import type { CallRateLimiter } from './call.rate-limiter.js';
 import type { CallRepository } from './call.repository.js';
-import { isLiveState, peerRoleOf, transition, type CallEvent } from './call.state.js';
+import { isLiveState, LIVE_CALL_STATES, peerRoleOf, transition, type CallEvent } from './call.state.js';
 import {
   HEARTBEAT_TIMEOUT_MS,
   PEER_PRESENCE_MS,
@@ -646,7 +646,7 @@ export class CallService {
     const endedAtIso = this.nowIso();
     let ended: CallRecord | null;
     try {
-      ended = await this.repository.end(call.id, call.state, 'completed', endedAtIso, {
+      ended = await this.repository.end(call.id, LIVE_CALL_STATES, 'completed', endedAtIso, {
         markRevoked: this.turnProvider === null,
         guard: handOver.guard,
         extra: handOver.statements(call, endedAtIso),
