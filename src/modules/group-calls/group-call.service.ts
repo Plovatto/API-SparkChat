@@ -122,7 +122,12 @@ export class GroupCallService {
       this.topologies.set(input.callId, INITIAL_TOPOLOGY);
       this.aloneSince.set(input.callId, nowMs);
       this.bind(participantId, actor.socketId, nowMs);
-      await this.ringRoom(input.callId, room, input.kind, actor.userId, nowMs);
+      const current = await this.roomService.getRoomById(room.id);
+      if (!current || !this.roomService.isParticipant(current, actor.userId)) {
+        await this.removeNonMember(input.callId, actor.userId);
+        throw AppError.of('groupCall.notAllowed');
+      }
+      await this.ringRoom(input.callId, current, input.kind, actor.userId, nowMs);
       await this.broadcastState(input.callId);
     });
   }
@@ -190,13 +195,14 @@ export class GroupCallService {
       return;
     }
     await this.queue.run(found.call.id, async () => {
-      const bound = this.bindings.get(found.participant.id) === actor.socketId;
-      const resumed = !bound && input.device !== undefined && this.resume(found.participant, actor, input.device);
       const call = await this.repository.findById(found.call.id);
-      if (!call || call.state !== 'active') {
+      const participant = call?.state === 'active' ? await this.participantOf(call.id, actor.userId) : null;
+      if (!call || !participant) {
         this.io.to(actor.socketId).emit('group-call:state', null);
         return;
       }
+      const bound = this.bindings.get(participant.id) === actor.socketId;
+      const resumed = !bound && input.device !== undefined && this.resume(participant, actor, input.device);
       const payload = await this.statePayload(call, await this.repository.activeParticipants(call.id));
       this.io.to(actor.socketId).emit('group-call:state', resumed ? { ...payload, resumable: true } : payload);
       if (resumed) {
@@ -275,7 +281,12 @@ export class GroupCallService {
       await this.endCall(callId, 'server-restart');
       return;
     }
+    const room = call.origin === 'room' && call.roomId ? await this.roomService.getRoomById(call.roomId) : null;
     for (const participant of await this.repository.activeParticipants(callId)) {
+      if (call.origin === 'room' && (!room || !this.roomService.isParticipant(room, participant.userId))) {
+        await this.removeParticipant(call, participant, 'removed');
+        continue;
+      }
       if (!this.isConnected(this.bindings.get(participant.id)) && nowMs - this.lastBeatOf(participant) >= GROUP_HEARTBEAT_LIVENESS_MS) {
         await this.removeParticipant(call, participant, 'connection-lost');
       }
@@ -312,6 +323,14 @@ export class GroupCallService {
     for (const inviteeId of invitees) {
       emitToUser(this.io, inviteeId).emit('group-call:incoming', { callId, origin: 'room', roomId: room.id, kind, invitedBy: inviterId, ringExpiresAt });
       this.push?.incomingCall({ userId: inviteeId, callId, roomId: room.id, kind, ringExpiresAtMs, group: true });
+    }
+  }
+
+  private async removeNonMember(callId: string, userId: string): Promise<void> {
+    const call = await this.repository.findById(callId);
+    const participant = call ? await this.participantOf(callId, userId) : null;
+    if (call && participant) {
+      await this.removeParticipant(call, participant, 'removed');
     }
   }
 

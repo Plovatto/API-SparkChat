@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { eq } from 'drizzle-orm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallParticipants } from '@/database/schema.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
 import type { GroupCallStatePayload } from '@/modules/group-calls/index.js';
@@ -187,6 +187,45 @@ describe('group call lifecycle', () => {
     expect(error.code).toBe('groupCall.notAllowed');
     const callId = await start(alice, roomId);
     expect((await errorOf(mallory.client, 'group-call:join', { callId, device: mallory.device })).code).toBe('groupCall.notAllowed');
+  });
+
+  it('drops a start whose starter left the room between the check and the insert, ringing nobody', async () => {
+    const h = await setup();
+    const [alice, bob, carol] = [await member(h, 'Alice'), await member(h, 'Bobby'), await member(h, 'Carol')];
+    const roomId = await groupOf(h, alice, [bob, carol]);
+    const original = h.roomService.getRoomById.bind(h.roomService);
+    const spy = vi.spyOn(h.roomService, 'getRoomById').mockImplementationOnce(async (id) => {
+      const stale = await original(id);
+      await h.roomService.leaveGroup(roomId, bob.id);
+      return stale;
+    });
+    const aliceIncoming = collectEvents(alice.client, 'group-call:incoming');
+    const carolIncoming = collectEvents(carol.client, 'group-call:incoming');
+    const callId = newCallId();
+
+    const error = await errorOf(bob.client, 'group-call:start', { callId, roomId, kind: 'voice', device: bob.device });
+    await settle();
+    spy.mockRestore();
+
+    expect(error.code).toBe('groupCall.notAllowed');
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'completed' });
+    expect(await h.groupCallRepository.isUserInCall(bob.id)).toBe(false);
+    expect([...aliceIncoming, ...carolIncoming]).toHaveLength(0);
+  });
+
+  it('removes a participant who is no longer a room member when the removal hook did not run', async () => {
+    const h = await setup();
+    const [alice, bob, carol] = [await member(h, 'Alice'), await member(h, 'Bobby'), await member(h, 'Carol')];
+    const roomId = await groupOf(h, alice, [bob, carol]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    await h.roomService.removeMember(roomId, alice.id, bob.id);
+
+    const left = waitForEvent(bob.client, 'group-call:left');
+    await h.groupCallService.runMaintenance();
+    expect(await left).toEqual({ callId, reason: 'removed' });
+    expect(media(h).closed(bob.id, false)).toBe(true);
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id]);
   });
 
   it('silences only the member who declined', async () => {
