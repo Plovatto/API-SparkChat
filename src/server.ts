@@ -6,7 +6,14 @@ import { logger } from './config/logger.js';
 import { webPushVapidConfig } from './config/web-push-env.js';
 import { db } from './database/turso-client.js';
 import { runMigrations } from './database/migrate.js';
-import { CallBudget, CallRateLimiter, CallRepository, CallService, createCloudflareTurnProvider } from './modules/calls/index.js';
+import {
+  CallBudget,
+  CallRateLimiter,
+  CallRepository,
+  CallService,
+  createCloudflareTurnProvider,
+} from './modules/calls/index.js';
+import { createCloudflareUsageMeter, RealtimeCommitmentRepository, RealtimeQuota } from './modules/realtime-quota/index.js';
 import { AvatarRepository, AvatarService } from './modules/avatars/index.js';
 import { createGifProvider } from './modules/gifs/index.js';
 import { AiService, AiUsageLimiter, AiUsageRepository, createGeminiRouter, currentUsageDate, ensureAssistantUser, loadAssistantIdentity } from './modules/ai/index.js';
@@ -252,6 +259,14 @@ const turnProvider =
   env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN
     ? createCloudflareTurnProvider({ keyId: env.CLOUDFLARE_TURN_KEY_ID, apiToken: env.CLOUDFLARE_TURN_API_TOKEN })
     : null;
+const usageMeter =
+  env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_ANALYTICS_API_TOKEN
+    ? createCloudflareUsageMeter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN })
+    : undefined;
+if (turnProvider && !usageMeter) {
+  logger.warn('TURN relay disabled: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN are required to guard the free tier');
+}
+const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(db), { meter: usageMeter });
 const vapid = webPushVapidConfig(env);
 const pushService = new PushService({
   publicKey: vapid?.publicKey ?? null,
@@ -279,7 +294,7 @@ new AssistantScheduler({
 }).start();
 logger.info(`Web Push: ${pushService.enabled ? 'enabled' : 'disabled (WEB_PUSH_* not set)'}`);
 
-const callService = new CallService(io, callRepository, roomService, messageService, new CallBudget(callRepository), new CallRateLimiter(), turnProvider, {
+const callService = new CallService(io, callRepository, roomService, messageService, new CallBudget(realtimeQuota), new CallRateLimiter(), turnProvider, {
   push: pushService,
 });
 callService.startMaintenance();

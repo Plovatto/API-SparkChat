@@ -268,6 +268,7 @@ Variables are read from `.env` and validated with Zod on startup, so the API ref
 | `PASSWORD_SCRYPT_COST`                                                        | `65536`                 | scrypt cost, a power of two up to `131072`                    |
 | `PASSWORD_LENGTH_DECLARATION_REQUIRED`                                        | `false`                 | Requires clients to declare the password length on sign-up    |
 | `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`                         |                         | TURN relay for calls. Set both or neither                     |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ANALYTICS_API_TOKEN`                     |                         | Required for TURN relay: reads the measured usage. Set both or neither |
 | `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` |                         | Web Push notifications. Set all three or none                 |
 | `KLIPY_API_KEY`                                                               |                         | Turns on the GIF gallery                                      |
 | `GIF_PROVIDER`                                                                | `klipy`                 | `klipy`, or `fake` for local tests                            |
@@ -279,6 +280,7 @@ Variables are read from `.env` and validated with Zod on startup, so the API ref
 <summary>Calls, push, and GIFs</summary>
 
 - **TURN.** `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN` turn on Cloudflare Realtime TURN credentials for voice and video calls. Without them, calls only use STUN and no relay is available.
+- **Free-tier guard.** A relay credential is only issued while the usage Cloudflare measured over the last 31 days, plus the worst case of every credential that has not expired, stays under 900 GB of the 1,000 GB included. It needs the analytics pair (token permission: Account Analytics read): without it, or when the measurement cannot be read for ten minutes, relay is refused and direct calls keep working. This guard is the only cap, because Cloudflare does not stop Realtime usage by itself.
 - **Web Push.** `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, and `WEB_PUSH_SUBJECT` turn on notifications while the app is closed (incoming call, call ended, and new message). Without them, the feature is off: `push:config` answers `{ enabled: false, publicKey: null }`, `push:subscribe` is refused, and nothing is sent. The keys are a P-256 VAPID pair in base64url (`npx web-push generate-vapid-keys`), and the subject is a `mailto:` address or an `https:` contact URL. Notifications carry only opaque ids (`callId`, `roomId`), never names, content, or keys, and are only sent to known push services.
 - **GIFs.** `KLIPY_API_KEY` turns on the GIF gallery with the KLIPY API. Without it, `GET /api/gifs/status` answers `enabled: false`. `GIF_PROVIDER=fake` is a deterministic provider for tests and local end-to-end runs, and the API refuses to start with it when `NODE_ENV=production`.
 

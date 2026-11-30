@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { budgetStep, callRelayBytes, FREE_TIER_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
+import { relaySecondsOf } from '@/modules/calls/call-budget.js';
 import { CallRateLimiter } from '@/modules/calls/call.rate-limiter.js';
 import { transition, type CallEvent } from '@/modules/calls/call.state.js';
 import { MAX_CALL_DURATION_MS, TURN_TTL_SECONDS } from '@/modules/calls/call.types.js';
@@ -177,24 +177,6 @@ describe('call rate limiter', () => {
   });
 });
 
-describe('call budget steps', () => {
-  const tier = FREE_TIER_BYTES;
-
-  it.each([
-    [0, 'none', true],
-    [0.59, 'none', true],
-    [0.6, 'video-360', true],
-    [0.79, 'video-360', true],
-    [0.8, 'audio-only-relay', true],
-    [0.94, 'audio-only-relay', true],
-    [0.95, 'audio-only-relay', false],
-    [1.2, 'audio-only-relay', false],
-  ])('at %s of the tier', (ratio, degrade, relayAvailable) => {
-    expect(budgetStep(ratio * tier, tier)).toEqual({ degrade, relayAvailable });
-  });
-
-});
-
 describe('relay seconds per participant', () => {
   const answeredAt = '2026-11-20T10:00:00.000Z';
   const base: CallRecord = {
@@ -208,7 +190,6 @@ describe('relay seconds per participant', () => {
     const call = { ...base, turnUsername: null, calleeTurnUsername: null, callerRelayMs: 3_000, calleeRelayMs: 2_000 };
     expect(relaySecondsOf(call, 'caller', threeHoursLater)).toBe(3);
     expect(relaySecondsOf(call, 'callee', threeHoursLater)).toBe(2);
-    expect(callRelayBytes(call, threeHoursLater)).toBe(Math.ceil(5 * 187_500));
   });
 
   it('adds closed windows and the window still open up to now', () => {
