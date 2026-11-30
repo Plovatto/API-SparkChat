@@ -1,4 +1,4 @@
-export { CallBudget } from './call-budget.js';
+export { ANALYTICS_LAG_MS, CallBudget, exceedsUserLimits, RELAY_PEAK_BYTES_PER_SECOND, userLimitWindows } from './call-budget.js';
 export type { CallClientToServerEvents, CallServerToClientEvents } from './call.events.js';
 export { CallRateLimiter } from './call.rate-limiter.js';
 export { CallRepository } from './call.repository.js';

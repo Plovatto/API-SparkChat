@@ -166,6 +166,12 @@ describe('recorded overrun', () => {
     expect((await quota.snapshot()).committedBytes).toBe(0);
   });
 
+  it.each([Number.NaN, -1, 0, 1.5, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])('throws on an invalid record ttl of %s', async (ttlMs) => {
+    const { quota } = await setup();
+    await expect(quota.record(USER, GB, ttlMs, 'sfu')).rejects.toThrow('Invalid realtime commitment ttl');
+    expect((await quota.snapshot()).committedBytes).toBe(0);
+  });
+
   it('keeps working after a storage failure', async () => {
     const repository = new RealtimeCommitmentRepository(await createTestDb());
     vi.spyOn(repository, 'add').mockRejectedValueOnce(new Error('boom'));

@@ -23,8 +23,8 @@ export interface RealtimeQuotaOptions {
   meter?: UsageMeter | undefined;
 }
 
-function isCommittable(bytes: number): boolean {
-  return Number.isSafeInteger(bytes) && bytes > 0;
+function isPositiveSafeInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 export class RealtimeQuota {
@@ -53,7 +53,7 @@ export class RealtimeQuota {
 
   commit(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind = 'turn'): Promise<string | null> {
     return this.exclusive(async () => {
-      if (!isCommittable(bytes)) {
+      if (!isPositiveSafeInteger(bytes)) {
         return null;
       }
       const { usedBytes, committedBytes, healthy } = await this.snapshot();
@@ -70,8 +70,11 @@ export class RealtimeQuota {
 
   record(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind): Promise<string> {
     return this.exclusive(async () => {
-      if (!isCommittable(bytes)) {
+      if (!isPositiveSafeInteger(bytes)) {
         throw new Error('Invalid realtime commitment bytes');
+      }
+      if (!isPositiveSafeInteger(ttlMs)) {
+        throw new Error('Invalid realtime commitment ttl');
       }
       return this.insert({ userId, bytes, kind }, this.now(), ttlMs);
     });
