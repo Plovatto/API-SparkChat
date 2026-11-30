@@ -539,11 +539,13 @@ export class GroupCallService {
       return;
     }
     const liveCalls: MaintainedCall[] = [];
-    for (const call of await this.repository.findLive()) {
-      if (call.state === 'active') {
-        liveCalls.push({ call, participants: await this.repository.activeParticipants(call.id), live: (participant) => this.isLive(participant) });
+    await this.guardedMaintenance('live calls', async () => {
+      for (const call of await this.repository.findLive()) {
+        if (call.state === 'active') {
+          liveCalls.push({ call, live: (participant) => this.isLive(participant) });
+        }
       }
-    }
+    });
     const { expired, endCalls } = await this.media.runMaintenance(liveCalls, { serialize: (callId, task) => this.queue.run(callId, task) });
     for (const participantId of expired) {
       await this.guardedMaintenance(participantId, () => this.expireParticipant(participantId));
@@ -926,10 +928,10 @@ export class GroupCallService {
       await this.broadcastState(call.id);
       return;
     }
-    if (!(await this.repository.rebindDevice(participant.id, device, authSessionId))) {
+    const nowMs = this.now();
+    if (!(await this.repository.rebindDevice(participant.id, device, authSessionId, nowMs))) {
       throw AppError.of('groupCall.notParticipant');
     }
-    const nowMs = this.now();
     this.bind(participant.id, actor.socketId, nowMs);
     this.mediaStates.delete(participant.id);
     await this.repository.bumpEpoch(call.id);
@@ -956,7 +958,6 @@ export class GroupCallService {
     this.forgetParticipant(left.id);
     this.forgetRelays(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
-    await this.repository.requestCloseOf(left.id, this.now());
     if (options.closeMedia) {
       await this.closeParticipantMedia(left, false);
     }
@@ -1007,17 +1008,18 @@ export class GroupCallService {
   private async advanceTopology(call: GroupCallRecord, event: TopologyEvent): Promise<boolean> {
     const current = await this.loadTopology(call);
     const step = stepTopology(current, event);
-    this.topologies.set(call.id, step.state);
     const moved = step.state.topology !== current.topology;
-    if (moved) {
+    if (step.closeSfu) {
+      await this.repository.returnToDirect(call.id, this.now());
+    } else if (moved) {
       await this.repository.setTopology(call.id, step.state.topology);
+    }
+    this.topologies.set(call.id, step.state);
+    if (moved) {
       await this.followTopology(call.id, step.state.topology, event.now);
     }
     if (step.closeSfu) {
       await this.closeCallMedia(call.id);
-      for (const participant of await this.repository.activeParticipants(call.id)) {
-        await this.repository.setLease(participant.id, null);
-      }
     }
     return moved;
   }

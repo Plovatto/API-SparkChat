@@ -569,19 +569,18 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         }
       });
     }
-    let hardStop = false;
-    await this.guarded('Failed to read the quota level for sfu maintenance', async () => {
-      hardStop = !videoAllowed((await this.budget.snapshot()).level);
-    });
-    if (hardStop) {
+    const level = await this.levelOrNull();
+    if (level !== null && !videoAllowed(level)) {
       await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
     }
     for (const { id: participantId } of expiring) {
+      let report = true;
       await this.guarded('Failed to close the media of an expired participant', async () => {
-        if (await this.queue.run(participantId, () => this.closeExpired(participantId))) {
-          result.expired.push(participantId);
-        }
+        report = await this.queue.run(participantId, () => this.closeExpired(participantId));
       });
+      if (report) {
+        result.expired.push(participantId);
+      }
     }
     for (const participantId of kept) {
       await this.guarded('Failed to close pulls beyond the lease', () => this.queue.run(participantId, () => this.closeExcessPulls(participantId)));
@@ -597,11 +596,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     if (!participant || participant.leftAt !== null || leaseInForce(participant, this.now())) {
       return false;
     }
-    try {
-      await this.closeSessionsOf(participantId);
-    } catch (err) {
-      logger.error({ err, participantId }, 'Failed to close the media of an expired participant');
-    }
+    await this.closeSessionsOf(participantId);
     return true;
   }
 
@@ -611,31 +606,46 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       return { expired: [], kept: [], end: false };
     }
     const onSfu = SFU_TOPOLOGIES.has(call.topology);
-    const { level } = await this.budget.snapshot();
     const participants = await this.repository.activeParticipants(call.id);
-    if (onSfu && videoAllowed(level)) {
+    const level = onSfu ? await this.levelOrNull() : null;
+    const renewed = new Set<string>();
+    if (level !== null && videoAllowed(level)) {
       for (const participant of participants.filter(live)) {
-        await this.renew(participant, participants.length, level);
+        await this.guarded('Failed to renew an sfu lease', async () => {
+          if (await this.renew(participant, participants.length, level)) {
+            renewed.add(participant.id);
+          }
+        });
       }
     }
-    const refreshed = await this.repository.activeParticipants(call.id);
-    const expired = onSfu ? refreshed.filter((participant) => !leaseInForce(participant, this.now())) : [];
-    const kept = refreshed.filter((participant) => !expired.includes(participant)).map((participant) => participant.id);
-    return { expired, kept, end: onSfu && !videoAllowed(level) };
+    const now = this.now();
+    const expired = onSfu ? participants.filter((participant) => !renewed.has(participant.id) && !leaseInForce(participant, now)) : [];
+    const kept = participants.filter((participant) => !expired.includes(participant)).map((participant) => participant.id);
+    return { expired, kept, end: level !== null && !videoAllowed(level) };
   }
 
-  private async renew(participant: GroupParticipantRecord, activeCount: number, level: QuotaLevel): Promise<void> {
+  private async renew(participant: GroupParticipantRecord, activeCount: number, level: QuotaLevel): Promise<boolean> {
     const now = this.now();
     const current = leaseInForce(participant, now);
     if (!current || current.expiresAtMs - now > SFU_RENEW_BEFORE_EXPIRY_MS) {
-      return;
+      return false;
     }
     const next = nextLeaseWindow(coverageFor(activeCount, level), now);
     if (commitmentBytes(current.window, next, now) === 0) {
-      return;
+      return false;
     }
-    if (await this.leases.grant({ userId: participant.userId, previous: current.window, next, purpose: 'renew' })) {
-      await this.repository.setLease(participant.id, { window: next, expiresAtMs: now + SFU_LEASE_MS });
+    if (!(await this.leases.grant({ userId: participant.userId, previous: current.window, next, purpose: 'renew' }))) {
+      return false;
+    }
+    return this.repository.setLease(participant.id, { window: next, expiresAtMs: now + SFU_LEASE_MS });
+  }
+
+  private async levelOrNull(): Promise<QuotaLevel | null> {
+    try {
+      return (await this.budget.snapshot()).level;
+    } catch (err) {
+      logger.error({ err }, 'Failed to read the quota level for sfu maintenance');
+      return null;
     }
   }
 
@@ -717,8 +727,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       rid: null,
       createdAt: now,
     }));
-    await this.repository.insertTracks(rows);
-    await this.repository.reopenForClose(session.id, now);
+    await this.repository.insertOrphansForClose(session.id, rows, now);
     const tracks = (await this.repository.openTracks(session.id)).filter((track) => rows.some((row) => row.id === track.id));
     await this.forceCloseTracks(session.id, tracks);
     const open = await this.repository.openTracks(session.id);

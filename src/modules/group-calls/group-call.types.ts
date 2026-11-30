@@ -102,7 +102,6 @@ export interface CountedPull {
 
 export interface MaintainedCall {
   call: GroupCallRecord;
-  participants: GroupParticipantRecord[];
   live: (participant: GroupParticipantRecord) => boolean;
 }
 

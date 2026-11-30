@@ -22,11 +22,13 @@ import {
   directCall,
   groupOf,
   join,
+  leave,
   liveRows,
   media,
   member,
   meterAt,
   migrating,
+  newDevice,
   ready,
   sfuCall,
   start,
@@ -44,7 +46,7 @@ async function sweep(s: Setup, live: (participant: GroupParticipantRecord) => bo
     if (!call) {
       throw new Error('call not found');
     }
-    liveCalls.push({ call, participants: await s.repository.activeParticipants(callId), live });
+    liveCalls.push({ call, live });
   }
   return s.media.runMaintenance(liveCalls);
 }
@@ -421,6 +423,23 @@ describe('group call maintenance under a slow or failing sfu', () => {
     expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
   });
 
+  it('stores orphan tracks already requested for close so a failure right after storing them is retried', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    s.sfu.failAfterApplying('addRemoteTracks');
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] })).rejects.toMatchObject({ code: 'groupCall.sfuFailed' });
+    const openTracks = s.repository.openTracks.bind(s.repository);
+    vi.spyOn(s.repository, 'openTracks').mockImplementationOnce(openTracks).mockRejectedValueOnce(new Error('db hiccup'));
+
+    await s.media.retryCloses();
+
+    expect((await s.repository.openTracks(alice)).map((track) => [track.mid, track.closeRequestedAt])).toEqual([['100', s.clock.now]]);
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(true);
+    await s.media.retryCloses();
+    expect(await s.repository.openTracks(alice)).toEqual([]);
+    expect(s.sfu.activeMids(alice)).toEqual([]);
+  });
+
   it('counts a session the sfu no longer knows (404 or 410) as closed', async () => {
     const s = await setup();
     const { bob, carol } = await withPublishers(s);
@@ -468,7 +487,7 @@ describe('group call maintenance under a slow or failing sfu', () => {
       return outcome;
     };
 
-    const result = await s.media.runMaintenance([{ call, participants: await s.repository.activeParticipants(CALL), live: () => true }], { serialize });
+    const result = await s.media.runMaintenance([{ call, live: () => true }], { serialize });
 
     expect(result.expired).toEqual([]);
     expect(s.sfu.forceClosed(carol)).toEqual([]);
@@ -515,6 +534,43 @@ describe('group call maintenance under a slow or failing sfu', () => {
 
     release();
     expect((await running).endCalls).toEqual([{ callId: CALL, reason: 'quota-exhausted' }]);
+  });
+
+  it('expires participants whose lease ran out and renews nobody while the quota level cannot be read', async () => {
+    const s = await setup();
+    const carol = await s.publish('carol', ['audio']);
+    s.clock.now += 240_000;
+    await s.lease('carol', coverageFor(3, 'normal'), s.clock.now - 1);
+    vi.spyOn(s.budget, 'snapshot').mockRejectedValue(new Error('meter down'));
+
+    const result = await sweep(s);
+
+    expect(result.expired).toEqual(['p-carol']);
+    expect(s.sfu.forceClosed(carol)).toEqual(['0']);
+    expect(await commitmentsOf(s)).toEqual([]);
+  });
+
+  it('still renews the others and expires participants when one renewal throws', async () => {
+    const s = await setup();
+    const carol = await s.publish('carol', ['audio']);
+    s.clock.now += 240_000;
+    await s.lease('carol', coverageFor(3, 'normal'), s.clock.now - 1);
+    vi.spyOn(s.leases, 'grant').mockRejectedValueOnce(new Error('meter down'));
+
+    const result = await sweep(s);
+
+    expect(result.expired).toEqual(['p-carol']);
+    expect(s.sfu.forceClosed(carol)).toEqual(['0']);
+    expect(await commitmentsOf(s, 'alice')).toEqual([]);
+    expect(await commitmentsOf(s, 'bob')).toHaveLength(1);
+  });
+
+  it('reports an expired participant to the service when its recheck cannot be read', async () => {
+    const s = await setup();
+    await s.lease('carol', coverageFor(3, 'normal'), s.clock.now - 1);
+    vi.spyOn(s.repository, 'findParticipant').mockRejectedValueOnce(new Error('db hiccup'));
+
+    expect((await sweep(s)).expired).toEqual(['p-carol']);
   });
 });
 
@@ -624,6 +680,91 @@ describe('group call maintenance in the service', () => {
     expect(await h.groupCallRepository.findSession(session)).toMatchObject({ closeRequestedAt: clock.now, closedAt: clock.now });
     expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
     expect(await h.groupCallRepository.openTracks(session)).toEqual([]);
+  });
+
+  it('marks the sessions of the previous device for close even when the transfer close failed early', async () => {
+    const { h, carol, callId } = await sfuCall();
+    const session = await sessionFor(h, callId, carol.id);
+    vi.spyOn(h.groupCallRepository, 'unclosedSessionsOf').mockRejectedValueOnce(new Error('db hiccup'));
+
+    await join(carol, callId, carol.client, newDevice());
+
+    expect(await h.groupCallRepository.findSession(session)).toMatchObject({ closeRequestedAt: clock.now, closedAt: null });
+    expect((await h.groupCallRepository.openTracks(session)).map((track) => track.closeRequestedAt)).toEqual([clock.now]);
+    await h.groupCallService.runMaintenance();
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    expect((await h.groupCallRepository.findSession(session))?.closedAt).toBe(clock.now);
+  });
+
+  it('requests the close of the sfu media with the leases cleared when the return to direct cannot close it', async () => {
+    const { h, alice, bob, callId } = await migrating();
+    const sessions = [await sessionFor(h, callId, alice.id), await sessionFor(h, callId, bob.id)];
+    vi.spyOn(h.groupCallRepository, 'participantIdsOf').mockRejectedValueOnce(new Error('db hiccup'));
+    await ready(h, alice, callId, 'direct');
+    const direct = stateWith(alice.client, (state) => state.topology === 'direct');
+
+    bob.client.emit('group-call:topology-ready', { callId, topology: 'direct' });
+    await direct;
+
+    expect((await liveRows(h, callId)).map((row) => row.leaseExpiresAt)).toEqual([null, null]);
+    for (const session of sessions) {
+      expect(await h.groupCallRepository.findSession(session)).toMatchObject({ closeRequestedAt: clock.now, closedAt: null });
+    }
+    await h.groupCallService.runMaintenance();
+    for (const session of sessions) {
+      expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+      expect((await h.groupCallRepository.findSession(session))?.closedAt).toBe(clock.now);
+    }
+  });
+
+  it('leaves the sfu on the next tick when the switch to direct could not be stored', async () => {
+    const { h, alice, bob, callId } = await migrating();
+    const session = await sessionFor(h, callId, alice.id);
+    vi.spyOn(h.groupCallRepository, 'returnToDirect').mockRejectedValueOnce(new Error('db hiccup'));
+    await leave(bob, callId);
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ topology: 'to-direct' });
+
+    await h.groupCallService.runMaintenance();
+
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ topology: 'direct' });
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    expect((await liveRows(h, callId)).map((row) => row.leaseExpiresAt)).toEqual([null]);
+  });
+
+  it('still runs the hard stop when the live calls cannot be listed for media maintenance', async () => {
+    const { h, carol, callId } = await sfuCall();
+    const session = await sessionFor(h, callId, carol.id);
+    await meterAt(h, 910 * GB);
+    const findLive = h.groupCallRepository.findLive.bind(h.groupCallRepository);
+    vi.spyOn(h.groupCallRepository, 'findLive').mockImplementationOnce(findLive).mockRejectedValueOnce(new Error('db hiccup'));
+
+    await h.groupCallService.runMaintenance();
+
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+  });
+
+  it('maintains the media of every other call when the participants of one call cannot be read', async () => {
+    const { h, callId, dave } = await sfuCall();
+    const erin = await member(h, 'Erinn');
+    const frank = await member(h, 'Frank');
+    const otherId = await start(dave, await groupOf(h, dave, [erin, frank]));
+    await join(erin, otherId);
+    await join(frank, otherId);
+    const activeParticipants = h.groupCallRepository.activeParticipants.bind(h.groupCallRepository);
+    vi.spyOn(h.groupCallRepository, 'activeParticipants').mockImplementation((id) => (id === callId ? Promise.reject(new Error('db hiccup')) : activeParticipants(id)));
+    clock.now += 200_000;
+    for (const user of [dave, erin, frank]) {
+      await beat(h, user, otherId);
+    }
+    clock.now += 40_000;
+
+    await h.groupCallService.runMaintenance();
+
+    expect(media(h).grants.filter((grant) => grant.purpose === 'renew').map((grant) => [grant.userId, grant.granted])).toEqual([
+      [dave.id, true],
+      [erin.id, true],
+      [frank.id, true],
+    ]);
   });
 
   it('skips a maintenance tick while the previous one is still running', async () => {

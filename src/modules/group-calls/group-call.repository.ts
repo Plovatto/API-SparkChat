@@ -249,12 +249,13 @@ export class GroupCallRepository implements SfuUsageSource {
     return rows.map(toCallRecord);
   }
 
-  async rebindDevice(participantId: string, deviceToken: string, authSessionId: string): Promise<boolean> {
-    const rows = await this.db
+  async rebindDevice(participantId: string, deviceToken: string, authSessionId: string, nowMs: number): Promise<boolean> {
+    const rebind = this.db
       .update(groupCallParticipants)
       .set({ deviceToken, authSessionId })
       .where(liveParticipant(participantId))
       .returning({ id: groupCallParticipants.id });
+    const [rows] = await this.db.batch([rebind, ...this.closeRequestsOfParticipant(participantId, nowMs)]);
     return rows.length > 0;
   }
 
@@ -272,7 +273,7 @@ export class GroupCallRepository implements SfuUsageSource {
       .update(groupCalls)
       .set({ epoch: sql`${groupCalls.epoch} + 1` })
       .where(and(sql`changes() > 0`, sql`${groupCalls.id} = (SELECT call_id FROM group_call_participants WHERE id = ${participantId})`));
-    const [[row]] = await this.db.batch([departure, epoch]);
+    const [[row]] = await this.db.batch([departure, epoch, ...this.closeRequestsOfParticipant(participantId, Date.parse(nowIso))]);
     return row ? toParticipantRecord(row) : null;
   }
 
@@ -289,10 +290,15 @@ export class GroupCallRepository implements SfuUsageSource {
   }
 
   async setTopology(callId: string, topology: GroupTopology): Promise<void> {
-    await this.db
-      .update(groupCalls)
-      .set({ topology })
-      .where(and(eq(groupCalls.id, callId), ne(groupCalls.state, 'ended')));
+    await this.topologyUpdate(callId, topology);
+  }
+
+  async returnToDirect(callId: string, nowMs: number): Promise<void> {
+    const leases = this.db
+      .update(groupCallParticipants)
+      .set(leaseColumns(null))
+      .where(and(eq(groupCallParticipants.callId, callId), isNull(groupCallParticipants.leftAt)));
+    await this.db.batch([this.topologyUpdate(callId, 'direct'), leases, ...this.closeRequestsOfCall(callId, nowMs)]);
   }
 
   async setLease(participantId: string, lease: ParticipantLease | null): Promise<boolean> {
@@ -479,27 +485,13 @@ export class GroupCallRepository implements SfuUsageSource {
     return row ? toParticipantRecord(row) : null;
   }
 
-  async requestCloseOf(participantId: string, nowMs: number): Promise<void> {
-    const unclosed = this.db
-      .select({ id: groupCallSfuSessions.id })
-      .from(groupCallSfuSessions)
-      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt)));
-    const tracks = this.db
-      .update(groupCallTracks)
-      .set({ closeRequestedAt: nowMs })
-      .where(and(inArray(groupCallTracks.sessionId, unclosed), isNull(groupCallTracks.closedAt), isNull(groupCallTracks.closeRequestedAt)));
-    const sessions = this.db
-      .update(groupCallSfuSessions)
-      .set({ closeRequestedAt: nowMs })
-      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt)));
-    await this.db.batch([tracks, sessions]);
-  }
-
-  async reopenForClose(sessionId: string, nowMs: number): Promise<void> {
-    await this.db
+  async insertOrphansForClose(sessionId: string, rows: NewSfuTrack[], nowMs: number): Promise<void> {
+    const orphans = this.db.insert(groupCallTracks).values(rows.map((row) => ({ ...row, closeRequestedAt: nowMs })));
+    const reopen = this.db
       .update(groupCallSfuSessions)
       .set({ closedAt: null, closeRequestedAt: nowMs })
       .where(and(eq(groupCallSfuSessions.id, sessionId), isNotNull(groupCallSfuSessions.closedAt)));
+    await this.db.batch([orphans, reopen]);
   }
 
   async setOverrunUntil(sessionId: string, untilMs: number): Promise<void> {
@@ -677,13 +669,39 @@ export class GroupCallRepository implements SfuUsageSource {
       .update(groupCallInvites)
       .set({ state: 'cancelled' })
       .where(and(only(groupCallInvites.callId), eq(groupCallInvites.state, 'ringing')));
-    const closes = [groupCallTracks, groupCallSfuSessions].map((table) =>
+    const [rows] = await this.db.batch([calls, participants, invites, ...this.closeRequestsOfCall(callId, nowMs)]);
+    return rows.map(toCallRecord);
+  }
+
+  private topologyUpdate(callId: string, topology: GroupTopology) {
+    return this.db
+      .update(groupCalls)
+      .set({ topology })
+      .where(and(eq(groupCalls.id, callId), ne(groupCalls.state, 'ended')));
+  }
+
+  private closeRequestsOfCall(callId: string | null, nowMs: number): BatchItem<'sqlite'>[] {
+    return [groupCallTracks, groupCallSfuSessions].map((table) =>
       this.db
         .update(table)
         .set({ closeRequestedAt: nowMs })
-        .where(and(only(table.callId), isNull(table.closedAt), isNull(table.closeRequestedAt))),
+        .where(and(callId === null ? undefined : eq(table.callId, callId), isNull(table.closedAt), isNull(table.closeRequestedAt))),
     );
-    const [rows] = await this.db.batch([calls, participants, invites, ...closes]);
-    return rows.map(toCallRecord);
+  }
+
+  private closeRequestsOfParticipant(participantId: string, nowMs: number): BatchItem<'sqlite'>[] {
+    const unclosed = this.db
+      .select({ id: groupCallSfuSessions.id })
+      .from(groupCallSfuSessions)
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt)));
+    const tracks = this.db
+      .update(groupCallTracks)
+      .set({ closeRequestedAt: nowMs })
+      .where(and(inArray(groupCallTracks.sessionId, unclosed), isNull(groupCallTracks.closedAt), isNull(groupCallTracks.closeRequestedAt)));
+    const sessions = this.db
+      .update(groupCallSfuSessions)
+      .set({ closeRequestedAt: nowMs })
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt)));
+    return [tracks, sessions];
   }
 }

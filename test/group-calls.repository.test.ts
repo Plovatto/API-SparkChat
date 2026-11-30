@@ -91,6 +91,15 @@ async function addTrack(id: string, overrides: Partial<typeof groupCallTracks.$i
     .values({ id, sessionId: 's', callId: 'g', direction: 'publish', kind: 'audio', mid: id, trackName: id, createdAt: NOW, ...overrides });
 }
 
+async function closeRequests() {
+  const sessions = await db.select().from(groupCallSfuSessions).orderBy(groupCallSfuSessions.id);
+  const tracks = await db.select().from(groupCallTracks).orderBy(groupCallTracks.id);
+  return {
+    sessions: sessions.map((row) => [row.id, row.closeRequestedAt]),
+    tracks: tracks.map((row) => [row.id, row.closeRequestedAt]),
+  };
+}
+
 describe('group call constants', () => {
   it('pins the limits of the plan', () => {
     expect({
@@ -333,16 +342,64 @@ describe('participants', () => {
     expect(await repo.activeParticipants('g')).toEqual([]);
   });
 
+  it('requests the close of the open media of a participant in the same write as the departure', async () => {
+    await startCall();
+    await repo.join('g', participant('a'));
+    await addSession('s-host', 'host', NOW);
+    await addSession('s-host-closed', 'host', NOW, { closedAt: NOW });
+    await addSession('s-a', 'a', NOW);
+    await addTrack('t-host', { sessionId: 's-host' });
+    await addTrack('t-host-requested', { sessionId: 's-host', closeRequestedAt: NOW - 1 });
+    await addTrack('t-a', { sessionId: 's-a' });
+
+    await repo.leave('p-host', 'left', iso(NOW + 1000));
+
+    expect(await closeRequests()).toEqual({
+      sessions: [
+        ['s-a', null],
+        ['s-host', NOW + 1000],
+        ['s-host-closed', null],
+      ],
+      tracks: [
+        ['t-a', null],
+        ['t-host', NOW + 1000],
+        ['t-host-requested', NOW - 1],
+      ],
+    });
+  });
+
+  it('requests the close of the sessions of the previous device in the same write as a rebind', async () => {
+    await startCall();
+    await repo.join('g', participant('a'));
+    await addSession('s-host', 'host', NOW);
+    await addSession('s-a', 'a', NOW);
+    await addTrack('t-host', { sessionId: 's-host' });
+    await addTrack('t-a', { sessionId: 's-a' });
+
+    expect(await repo.rebindDevice('p-host', 'tablet', 'session-2', NOW + 5)).toBe(true);
+
+    expect(await closeRequests()).toEqual({
+      sessions: [
+        ['s-a', null],
+        ['s-host', NOW + 5],
+      ],
+      tracks: [
+        ['t-a', null],
+        ['t-host', NOW + 5],
+      ],
+    });
+  });
+
   it('rebinds the device and records heartbeats only while live', async () => {
     await startCall();
 
-    expect(await repo.rebindDevice('p-host', 'tablet', 'session-2')).toBe(true);
+    expect(await repo.rebindDevice('p-host', 'tablet', 'session-2', NOW)).toBe(true);
     await repo.touchHeartbeat('p-host', iso(NOW + 5000));
     expect((await repo.activeParticipants('g'))[0]).toMatchObject({ deviceToken: 'tablet', authSessionId: 'session-2', lastHeartbeatAt: iso(NOW + 5000) });
 
     await repo.leave('p-host', 'left', NOW_ISO);
     await repo.touchHeartbeat('p-host', iso(NOW + 9000));
-    expect(await repo.rebindDevice('p-host', 'phone', 'session-3')).toBe(false);
+    expect(await repo.rebindDevice('p-host', 'phone', 'session-3', NOW)).toBe(false);
     const [row] = await db.select().from(groupCallParticipants);
     expect(row).toMatchObject({ deviceToken: 'tablet', lastHeartbeatAt: iso(NOW + 5000) });
   });
@@ -375,6 +432,37 @@ describe('call state', () => {
     await repo.setTopology('g', 'direct');
     expect((await repo.findById('g'))!.topology).toBe('sfu');
     await expect(repo.bumpEpoch('missing')).rejects.toThrow();
+  });
+
+  it('returns a call to direct, clearing its leases and requesting the close of its sfu media at once', async () => {
+    await startCall();
+    await startCall('other', 'x');
+    await repo.join('g', participant('a'));
+    await repo.setTopology('g', 'to-direct');
+    const lease = { window: { coverage: { audio: 2, video: 2 }, coveredUntil: NOW + 420_000 }, expiresAtMs: NOW + 300_000 };
+    for (const participantId of ['p-host', 'p-a', 'p-x']) {
+      await repo.setLease(participantId, lease);
+    }
+    await addSession('s-host', 'host', NOW);
+    await addSession('s-other', 'x', NOW, { callId: 'other' });
+    await addTrack('t-host', { sessionId: 's-host' });
+    await addTrack('t-other', { sessionId: 's-other', callId: 'other' });
+
+    await repo.returnToDirect('g', NOW + 10);
+
+    expect(await repo.findById('g')).toMatchObject({ topology: 'direct' });
+    expect((await repo.activeParticipants('g')).map((row) => row.leaseExpiresAt)).toEqual([null, null]);
+    expect((await repo.activeParticipants('other')).map((row) => row.leaseExpiresAt)).toEqual([NOW + 300_000]);
+    expect(await closeRequests()).toEqual({
+      sessions: [
+        ['s-host', NOW + 10],
+        ['s-other', null],
+      ],
+      tracks: [
+        ['t-host', NOW + 10],
+        ['t-other', null],
+      ],
+    });
   });
 
   it('finds live calls by room and by source', async () => {
@@ -425,20 +513,20 @@ describe('call state', () => {
 
     await repo.end('g', 'completed', NOW_ISO, NOW + 10);
 
-    const sessions = await db.select().from(groupCallSfuSessions).orderBy(groupCallSfuSessions.id);
-    expect(sessions.map((row) => [row.id, row.closeRequestedAt])).toEqual([
-      ['s-closed', null],
-      ['s-open', NOW + 10],
-      ['s-other', null],
-      ['s-requested', NOW - 1],
-    ]);
-    const tracks = await db.select().from(groupCallTracks).orderBy(groupCallTracks.id);
-    expect(tracks.map((row) => [row.id, row.closeRequestedAt])).toEqual([
-      ['t-closed', null],
-      ['t-open', NOW + 10],
-      ['t-other', null],
-      ['t-requested', NOW - 1],
-    ]);
+    expect(await closeRequests()).toEqual({
+      sessions: [
+        ['s-closed', null],
+        ['s-open', NOW + 10],
+        ['s-other', null],
+        ['s-requested', NOW - 1],
+      ],
+      tracks: [
+        ['t-closed', null],
+        ['t-open', NOW + 10],
+        ['t-other', null],
+        ['t-requested', NOW - 1],
+      ],
+    });
     expect(await repo.pendingSeats('g', NOW_ISO)).toBe(0);
     expect(await repo.pendingSeats('other', NOW_ISO)).toBe(1);
     expect(await repo.settleInvite('i2', 'accepted')).toBe(false);
