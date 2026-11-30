@@ -7,7 +7,7 @@ import { buildAssistantIdentity } from '@/modules/ai/ai.identity.js';
 import { AiRouter } from '@/modules/ai/ai.provider.js';
 import { AiService } from '@/modules/ai/ai.service.js';
 import { AiUsageLimiter, AiUsageRepository } from '@/modules/ai/ai.usage-limiter.js';
-import { CallBudget, CallRateLimiter, CallRepository, CallService, type TurnProvider } from '@/modules/calls/index.js';
+import { CallBudget, CallRateLimiter, CallRepository, CallService, type GroupCallBridge, type TurnProvider } from '@/modules/calls/index.js';
 import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
 import { PushRateLimiter, PushRepository, PushService, type PushSender } from '@/modules/push/index.js';
 import { MessageRateLimiter, RecordingService, RoomPresenceService, TypingService } from '@/modules/messages/index.js';
@@ -37,7 +37,13 @@ export interface SocketHarnessOptions {
   socketEventBudgets?: SocketEventBudgets;
   socketConnectionLimits?: SocketConnectionLimits;
   loginRateLimiter?: LoginRateLimiter;
-  calls?: { turnProvider?: TurnProvider; now?: () => number; enabled?: boolean; measuredBytes?: () => number };
+  calls?: {
+    turnProvider?: TurnProvider;
+    now?: () => number;
+    enabled?: boolean;
+    measuredBytes?: () => number;
+    groups?: (db: Awaited<ReturnType<typeof buildRoomService>>['db']) => GroupCallBridge;
+  };
   push?: { sender?: PushSender; publicKey?: string; limiter?: PushRateLimiter };
   transparency?: boolean;
   scheduledMessages?: NonNullable<Parameters<typeof registerSocketHandlers>[1]['scheduledMessages']>;
@@ -96,7 +102,12 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     callBudget,
     new CallRateLimiter(clock),
     options.calls?.turnProvider ?? null,
-    { now: clock, push: pushService, ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }) },
+    {
+      now: clock,
+      push: pushService,
+      ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }),
+      ...(options.calls?.groups ? { groups: options.calls.groups(services.db) } : {}),
+    },
   );
   const transparency = options.transparency ? buildTransparency(services.db, services.userRepository, services.userService) : null;
   registerSocketHandlers(io, {

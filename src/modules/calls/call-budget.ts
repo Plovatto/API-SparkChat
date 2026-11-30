@@ -28,12 +28,16 @@ export interface BudgetSnapshot {
   healthy: boolean;
 }
 
+export function relayWindowSeconds(closedMs: number, since: string | null, endedAt: string | null, nowMs: number): number {
+  const endMs = endedAt ? Date.parse(endedAt) : nowMs;
+  const openMs = since ? Math.max(0, endMs - Date.parse(since)) : 0;
+  return Math.max(0, closedMs + openMs) / 1000;
+}
+
 export function relaySecondsOf(call: CallRecord, role: CallRole, nowMs: number): number {
   const closedMs = role === 'caller' ? call.callerRelayMs : call.calleeRelayMs;
   const since = role === 'caller' ? call.callerRelaySince : call.calleeRelaySince;
-  const endMs = call.endedAt ? Date.parse(call.endedAt) : nowMs;
-  const openMs = since ? Math.max(0, endMs - Date.parse(since)) : 0;
-  return Math.max(0, closedMs + openMs) / 1000;
+  return relayWindowSeconds(closedMs, since, call.endedAt, nowMs);
 }
 
 export function monthKey(timestamp: number): string {

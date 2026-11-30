@@ -27,6 +27,7 @@ import {
   type CallKind,
   type CallRecord,
   type CallRole,
+  type GroupCallBridge,
   type IceServer,
 } from './call.types.js';
 import { SignalQueue } from './call.signal-queue.js';
@@ -52,6 +53,7 @@ export interface CallServiceOptions {
   now?: () => number;
   push?: CallPushNotifier;
   declineTokens?: CallDeclineTokens;
+  groups?: GroupCallBridge;
 }
 
 export interface IceServersResult {
@@ -99,6 +101,7 @@ export class CallService {
   private readonly graceUntil: number;
   private readonly push: CallPushNotifier | null;
   private readonly declineTokens: CallDeclineTokens;
+  private readonly groups: GroupCallBridge | null;
 
   constructor(
     private readonly io: AppServer,
@@ -115,6 +118,7 @@ export class CallService {
     this.graceUntil = this.now() + RESTART_GRACE_MS;
     this.push = options.push ?? null;
     this.declineTokens = options.declineTokens ?? new CallDeclineTokens({ now: this.now });
+    this.groups = options.groups ?? null;
   }
 
   async getConfig(): Promise<CallConfig> {
@@ -235,17 +239,17 @@ export class CallService {
 
     await this.endAbandonedCall(actor.userId);
 
-    if (await this.repository.findOpenForUser(actor.userId)) {
+    if (await this.isBusy(actor.userId)) {
       throw AppError.of('call.alreadyInCall');
     }
 
-    if (await this.repository.findOpenForUser(calleeId)) {
+    if (await this.isBusy(calleeId)) {
       await this.rejectBusy(newCall);
       throw AppError.of('call.peerBusy');
     }
 
     if (!(await this.repository.insertIfBothFree(newCall))) {
-      if (await this.repository.findOpenForUser(actor.userId)) {
+      if (await this.isBusy(actor.userId)) {
         throw AppError.of('call.alreadyInCall');
       }
       await this.rejectBusy(newCall);
@@ -753,6 +757,13 @@ export class CallService {
     return call;
   }
 
+  private async isBusy(userId: string): Promise<boolean> {
+    if (await this.repository.findOpenForUser(userId)) {
+      return true;
+    }
+    return (await this.groups?.isInCall(userId)) ?? false;
+  }
+
   private async rejectBusy(newCall: Parameters<CallRepository['insertEnded']>[0]): Promise<void> {
     await this.repository.insertEnded(newCall, 'busy');
     const ended = await this.repository.findById(newCall.id);
@@ -912,10 +923,18 @@ export class CallService {
   private async userRelayExhausted(userId: string): Promise<boolean> {
     const { monthStartIso, dayStartIso, nowIso } = userLimitWindows(this.now());
     const [monthSeconds, daySeconds] = await Promise.all([
-      this.repository.relaySecondsForUser(userId, monthStartIso, nowIso),
-      this.repository.relaySecondsForUser(userId, dayStartIso, nowIso),
+      this.relaySecondsBetween(userId, monthStartIso, nowIso),
+      this.relaySecondsBetween(userId, dayStartIso, nowIso),
     ]);
     return exceedsUserLimits(monthSeconds, daySeconds);
+  }
+
+  private async relaySecondsBetween(userId: string, fromIso: string, toIso: string): Promise<number> {
+    const [direct, group] = await Promise.all([
+      this.repository.relaySecondsForUser(userId, fromIso, toIso),
+      this.groups?.relaySecondsForUser(userId, fromIso, toIso) ?? 0,
+    ]);
+    return direct + group;
   }
 
   private requireBoundSocket(call: CallRecord, role: CallRole, socketId: string): void {

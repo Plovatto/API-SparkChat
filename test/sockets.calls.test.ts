@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
-import { CallBudget, CallRateLimiter, CallService } from '@/modules/calls/index.js';
+import { CallBudget, CallRateLimiter, CallService, type GroupCallBridge } from '@/modules/calls/index.js';
 import type { TurnCredential, TurnProvider } from '@/modules/calls/turn-credentials.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import { collectEvents, settle, startSocketHarness, waitForEvent, type TestClient } from './support/socket-harness.js';
@@ -79,10 +79,11 @@ function fakeTurn(): FakeTurn {
   return turn;
 }
 
-async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number } = {}) {
+async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge } = {}) {
   clock.now = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const { groups } = options;
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}) },
+    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}), ...(groups ? { groups: () => groups } : {}) },
   });
   harness = h;
   const alice = await h.createAccount('Alice');
@@ -771,6 +772,24 @@ describe('TURN credentials', () => {
     bobClient.emit('call:ice-servers', { callId, protectIp: false });
     expect(await stun).toMatchObject({ relayOnly: false, degrade, iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }] });
     expect(turn.generateSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the rolling day', 6 * 3600, '2026-06-14T12:00:00.000Z'],
+    ['the calendar month', 20 * 3600, '2026-06-01T00:00:00.000Z'],
+  ])('counts group call relay time towards the limit of %s', async (_window, seconds, windowStart) => {
+    const turn = fakeTurn();
+    const groupRelay = vi.fn((_userId: string, fromIso: string) => Promise.resolve(fromIso === windowStart ? seconds : 0));
+    const { h, alice, room, aliceClient, bobClient } = await setup({ turn, groups: { isInCall: () => Promise.resolve(false), relaySecondsForUser: groupRelay } });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+
+    const refused = expectError(aliceClient, 'call:ice-servers');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: true });
+
+    expect((await refused).code).toBe('call.relayUnavailable');
+    expect(turn.generateSpy).not.toHaveBeenCalled();
+    expect(groupRelay).toHaveBeenCalledWith(alice.user.id, windowStart, '2026-06-15T12:00:00.000Z');
   });
 
   it('refuses a relay credential that could cross the hard stop', async () => {

@@ -43,6 +43,12 @@ export interface CallRecord {
   calleeRelaySince: string | null;
 }
 
+export interface GroupCallBridge {
+  isInCall(userId: string): Promise<boolean>;
+  relaySecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number>;
+  onCallEnded?(call: CallRecord): void;
+}
+
 export interface IceServer {
   urls: string[];
   username?: string;

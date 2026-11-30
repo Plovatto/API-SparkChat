@@ -1,4 +1,5 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
+import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
 import { callUsage, calls } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import { BITRATE_CEILING_BYTES_PER_SECOND, relaySecondsOf } from './call-budget.js';
@@ -58,14 +59,11 @@ export class CallRepository {
   }
 
   async insertIfBothFree(call: NewCall): Promise<boolean> {
+    const parties = [call.callerId, call.calleeId];
     const result = await this.db.run(sql`
       INSERT INTO calls (id, room_id, caller_id, callee_id, kind, state, created_at, relay_used)
       SELECT ${call.id}, ${call.roomId}, ${call.callerId}, ${call.calleeId}, ${call.kind}, 'ringing', ${call.createdAt}, 0
-      WHERE NOT EXISTS (
-        SELECT 1 FROM calls
-        WHERE state != 'ended'
-          AND (caller_id IN (${call.callerId}, ${call.calleeId}) OR callee_id IN (${call.callerId}, ${call.calleeId}))
-      )
+      WHERE ${noOpenCall(parties)} AND ${noLiveGroupParticipation(parties)}
     `);
     return result.rowsAffected > 0;
   }
