@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { realtimeCommitments } from '@/database/schema.js';
-import { ANALYTICS_LAG_MS } from '@/modules/calls/index.js';
+import { ANALYTICS_LAG_MS, RING_TIMEOUT_MS } from '@/modules/calls/index.js';
 import { leaseOf } from '@/modules/group-calls/group-call.repository.js';
-import { ALONE_TIMEOUT_MS, type CallSerializer, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
+import { ALONE_TIMEOUT_MS, GROUP_HEARTBEAT_LIVENESS_MS, type CallSerializer, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
 import {
   commitmentBytes,
   coverageFor,
@@ -19,6 +19,7 @@ import {
   beat,
   clock,
   closeScenario,
+  directCall,
   groupOf,
   join,
   liveRows,
@@ -32,7 +33,7 @@ import {
   stateWith,
   type Harness,
 } from './support/group-call-scenario.js';
-import { waitForEvent } from './support/socket-harness.js';
+import { settle, waitForEvent } from './support/socket-harness.js';
 
 afterEach(closeScenario);
 
@@ -474,6 +475,33 @@ describe('group call maintenance under a slow or failing sfu', () => {
     expect(await s.sessionRow(carol)).toMatchObject({ closeRequestedAt: null, closedAt: null });
   });
 
+  it('keeps retrying and charging overruns when the quota level cannot be read', async () => {
+    const s = await setup();
+    await s.publish('bob', ['audio']);
+    s.sfu.closesFail = true;
+    await s.media.closeParticipant(await s.participantOf('bob'), { tail: false });
+    s.clock.now += SFU_CLOSE_GRACE_MS;
+    const closes = s.sfu.count('closeTracks');
+    vi.spyOn(s.budget, 'snapshot').mockRejectedValueOnce(new Error('db down'));
+
+    await s.media.runMaintenance([]);
+
+    expect(s.sfu.count('closeTracks')).toBeGreaterThan(closes);
+    expect(await commitmentsOf(s, 'bob')).toEqual([overrun(s)]);
+  });
+
+  it('still runs the hard stop at the end of the sweep when the first level read fails', async () => {
+    const s = await setup();
+    const { bob, carol } = await withPublishers(s);
+    await s.meterAt(910 * GB);
+    vi.spyOn(s.budget, 'snapshot').mockRejectedValueOnce(new Error('db down'));
+
+    await s.media.runMaintenance([]);
+
+    expect(s.sfu.forceClosed(bob)).toEqual(['0', '1']);
+    expect(s.sfu.forceClosed(carol)).toEqual(['0', '1']);
+  });
+
   it('runs the hard stop before retries that are stuck on the sfu', async () => {
     const s = await setup();
     const { bob } = await withPublishers(s);
@@ -567,6 +595,35 @@ describe('group call maintenance in the service', () => {
     reported.mockResolvedValue({ expired: [aliceRow.id], endCalls: [] });
     await h.groupCallService.runMaintenance();
     expect((await liveRows(h, callId)).map((row) => row.userId)).toContain(alice.id);
+  });
+
+  it('expires invites even when media maintenance fails', async () => {
+    const { h, carol, callId } = await directCall();
+    vi.spyOn(media(h), 'runMaintenance').mockRejectedValue(new Error('db down'));
+    const ended = waitForEvent(carol.client, 'group-call:ring-ended');
+    clock.now += RING_TIMEOUT_MS + 1;
+
+    await h.groupCallService.runMaintenance();
+
+    expect(await ended).toEqual({ callId });
+  });
+
+  it('marks the sessions of a participant lost by connection for close even when the media close failed early', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    const session = await sessionFor(h, callId, carol.id);
+    carol.client.disconnect();
+    await settle();
+    clock.now += GROUP_HEARTBEAT_LIVENESS_MS;
+    await beat(h, alice, callId);
+    await beat(h, bob, callId);
+    vi.spyOn(h.groupCallRepository, 'unclosedSessionsOf').mockRejectedValueOnce(new Error('db hiccup'));
+
+    await h.groupCallService.runMaintenance();
+
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id]);
+    expect(await h.groupCallRepository.findSession(session)).toMatchObject({ closeRequestedAt: clock.now, closedAt: clock.now });
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    expect(await h.groupCallRepository.openTracks(session)).toEqual([]);
   });
 
   it('skips a maintenance tick while the previous one is still running', async () => {

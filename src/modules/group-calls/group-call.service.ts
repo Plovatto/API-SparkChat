@@ -459,22 +459,25 @@ export class GroupCallService {
   }
 
   private async sweep(): Promise<void> {
+    await this.guardedMaintenance('calls', () => this.maintainCalls());
+    await this.guardedMaintenance('media', () => this.maintainMedia());
+    await this.guardedMaintenance('invites', () => this.expireRingingInvites());
+    await this.guardedMaintenance('credentials', () => this.sweepCredentials());
+  }
+
+  private async maintainCalls(): Promise<void> {
     for (const call of await this.repository.findLive()) {
-      if (call.state !== 'active') {
-        continue;
-      }
-      try {
-        await this.queue.run(call.id, () => this.maintainCall(call.id));
-      } catch (err) {
-        logger.error({ err, callId: call.id }, 'Group call maintenance failed');
+      if (call.state === 'active') {
+        await this.guardedMaintenance(call.id, () => this.queue.run(call.id, () => this.maintainCall(call.id)));
       }
     }
-    await this.maintainMedia();
+  }
+
+  private async expireRingingInvites(): Promise<void> {
     for (const invite of await this.repository.expireInvites(this.nowIso())) {
       this.endRing(invite.callId, invite.inviteeId, 'missed');
       await this.announceInvite(invite.callId, invite.inviteeId, 'expired');
     }
-    await this.sweepCredentials();
   }
 
   startMaintenance(): () => void {
@@ -559,7 +562,6 @@ export class GroupCallService {
       const call = await this.repository.findById(found.callId);
       const participant = await this.repository.findParticipant(participantId);
       if (call?.state === 'active' && SFU_TOPOLOGIES.has(call.topology) && participant?.leftAt === null && !leaseInForce(participant, this.now())) {
-        await this.repository.requestCloseOf(participant.id, this.now());
         await this.removeParticipant(call, participant, 'lease-expired', { closeMedia: false });
       }
     });
@@ -569,7 +571,7 @@ export class GroupCallService {
     try {
       await task();
     } catch (err) {
-      logger.error({ err, target }, 'Group call media maintenance failed');
+      logger.error({ err, target }, 'Group call maintenance failed');
     }
   }
 
@@ -954,6 +956,7 @@ export class GroupCallService {
     this.forgetParticipant(left.id);
     this.forgetRelays(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
+    await this.repository.requestCloseOf(left.id, this.now());
     if (options.closeMedia) {
       await this.closeParticipantMedia(left, false);
     }

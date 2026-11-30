@@ -149,6 +149,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       if (open && !input.restart) {
         return { sessionId: open.id };
       }
+      await this.requireBelowHardStop();
       if (open) {
         await this.closeSession(open);
       }
@@ -174,9 +175,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       if (new Set(kinds).size !== kinds.length || kinds.some(kindTaken) || input.tracks.some((track) => open.some((existing) => existing.mid === track.mid))) {
         throw AppError.of('groupCall.invalidState');
       }
-      if (kinds.some((kind) => VIDEO_KINDS.has(kind)) && !videoAllowed((await this.budget.snapshot()).level)) {
-        throw AppError.of('groupCall.notAllowed');
-      }
+      await this.requireBelowHardStop();
       if (!kinds.includes('screen')) {
         return this.addPublished(session, input);
       }
@@ -198,14 +197,11 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         throw invalidPayload();
       }
       const session = await this.requireSession(participant);
-      const { level } = await this.budget.snapshot();
+      const level = await this.requireBelowHardStop();
       const open = await this.repository.openTracks(session.id);
       const pulls: { item: SfuPullRequest; source: { track: SfuTrackRecord; sessionId: string }; rid: string | null }[] = [];
       for (const item of input.tracks) {
         if (item.userId === participant.userId) {
-          throw AppError.of('groupCall.notAllowed');
-        }
-        if (VIDEO_KINDS.has(item.kind) && !videoAllowed(level)) {
           throw AppError.of('groupCall.notAllowed');
         }
         const source = await this.repository.findOpenPublished(call.id, item.userId, item.kind);
@@ -447,6 +443,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     }
   }
 
+  private async requireBelowHardStop(): Promise<QuotaLevel> {
+    const { level } = await this.budget.snapshot();
+    if (!videoAllowed(level)) {
+      throw AppError.of('groupCall.notAllowed');
+    }
+    return level;
+  }
+
   private async requireSession(participant: GroupParticipantRecord): Promise<SfuSessionRecord> {
     const session = await this.repository.openSessionFor(participant.id);
     if (!session) {
@@ -565,7 +569,10 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         }
       });
     }
-    const hardStop = !videoAllowed((await this.budget.snapshot()).level);
+    let hardStop = false;
+    await this.guarded('Failed to read the quota level for sfu maintenance', async () => {
+      hardStop = !videoAllowed((await this.budget.snapshot()).level);
+    });
     if (hardStop) {
       await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
     }
@@ -581,9 +588,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     }
     await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
     await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
-    if (!hardStop) {
-      await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
-    }
+    await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
     return result;
   }
 

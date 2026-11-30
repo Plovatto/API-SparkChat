@@ -168,7 +168,7 @@ describe('group call media publishing', () => {
     await expect(s.media.publish(s.actor('bob'), publishOf(['screen']))).resolves.toMatchObject({ tracks: [{ mid: '0', kind: 'screen', ok: true }] });
   });
 
-  it('refuses video publishing only once the quota is exhausted', async () => {
+  it('refuses new sessions, audio and video publishing only once the quota is exhausted', async () => {
     const s = await setup();
     await s.media.openSession(s.actor('alice'));
     await s.lease('alice');
@@ -177,7 +177,20 @@ describe('group call media publishing', () => {
     await expect(s.media.publish(s.actor('alice'), publishOf(['audio', 'camera']))).resolves.toMatchObject({ tracks: [{ ok: true }, { ok: true }] });
     await s.meterAt(910 * GB);
     await s.lease('alice');
+    await s.lease('bob');
     await expect(s.media.publish(s.actor('alice'), { sessionDescription: offerOf([{ mid: '2', kind: 'screen' }]), tracks: [{ mid: '2', kind: 'screen' }] })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
+    await expect(s.media.openSession(s.actor('bob'))).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
+    await expect(s.media.openSession(s.actor('alice'), { restart: true })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
+    expect(s.sfu.count('newSession')).toBe(1);
+  });
+
+  it('refuses an audio publish once the quota is exhausted', async () => {
+    const s = await setup();
+    await s.media.openSession(s.actor('alice'));
+    await s.meterAt(910 * GB);
+    await s.lease('alice');
+    await expect(s.media.publish(s.actor('alice'), publishOf(['audio']))).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
+    expect(s.sfu.count('addLocalTracks')).toBe(0);
   });
 
   it('force closes published tracks whose rows could not be stored', async () => {
@@ -296,7 +309,7 @@ describe('group call media pulls', () => {
     await s.meterAt(910 * GB);
     await s.lease('alice');
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }, { userId: 'bob', kind: 'screen' }] })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
-    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }] })).resolves.toMatchObject({ tracks: [{ userId: 'carol' }] });
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
   });
 
   it('honours the requested layer at normal usage', async () => {
