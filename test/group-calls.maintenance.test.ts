@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { realtimeCommitments } from '@/database/schema.js';
 import { ANALYTICS_LAG_MS } from '@/modules/calls/index.js';
 import { leaseOf } from '@/modules/group-calls/group-call.repository.js';
-import type { GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
+import { ALONE_TIMEOUT_MS, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
 import {
   commitmentBytes,
   coverageFor,
@@ -13,7 +13,8 @@ import {
   type LeaseRequest,
 } from '@/modules/group-calls/sfu-lease.js';
 import type { RealtimeQuota } from '@/modules/realtime-quota/index.js';
-import { ANSWER, CALL, GB, setup, START, withPublishers, type Setup } from './support/group-call-media-fixture.js';
+import { SFU_RETRY_BACKOFF_MAX_MS } from '@/modules/group-calls/group-call.media.js';
+import { ANSWER, CALL, GB, OTHER_CALL, setup, START, withPublishers, type Setup } from './support/group-call-media-fixture.js';
 import {
   beat,
   clock,
@@ -35,12 +36,21 @@ import { waitForEvent } from './support/socket-harness.js';
 
 afterEach(closeScenario);
 
-async function sweep(s: Setup, live: (participant: GroupParticipantRecord) => boolean = () => true) {
-  const call = await s.repository.findById(CALL);
-  if (!call) {
-    throw new Error('call not found');
+async function sweep(s: Setup, live: (participant: GroupParticipantRecord) => boolean = () => true, callIds: string[] = [CALL]) {
+  const liveCalls = [];
+  for (const callId of callIds) {
+    const call = await s.repository.findById(callId);
+    if (!call) {
+      throw new Error('call not found');
+    }
+    liveCalls.push({ call, participants: await s.repository.activeParticipants(callId), live });
   }
-  return s.media.runMaintenance([{ call, participants: await s.repository.activeParticipants(CALL), live }]);
+  return s.media.runMaintenance(liveCalls);
+}
+
+async function leaseOfId(s: Setup, participantId: string) {
+  const participant = await s.repository.findParticipant(participantId);
+  return participant ? leaseOf(participant) : null;
 }
 
 async function commitmentsOf(s: Setup, userId?: string) {
@@ -143,6 +153,7 @@ describe('group call force close retries and overruns', () => {
     expect(await commitmentsOf(s)).toHaveLength(6);
 
     s.sfu.closesFail = false;
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
     await s.media.runMaintenance([]);
     expect((await s.sessionRow(alice))?.closedAt).toBe(s.clock.now);
     expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
@@ -191,9 +202,14 @@ describe('group call force close retries and overruns', () => {
     s.sfu.failNext('getSession');
     await s.media.retryCloses();
     expect(await s.repository.openTracks(bob)).toHaveLength(1);
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
     await s.media.retryCloses();
     expect(await s.repository.openTracks(bob)).toHaveLength(1);
     expect(s.sfu.count('getSession')).toBe(2);
+    s.sfu.missingSessions.set(bob, 500);
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
+    await s.media.retryCloses();
+    expect(await s.repository.openTracks(bob)).toHaveLength(1);
     expect(await s.sessionRow(bob)).toMatchObject({ closedAt: null });
   });
 
@@ -295,6 +311,152 @@ describe('group call quota level on the sfu', () => {
   });
 });
 
+describe('group call maintenance under a slow or failing sfu', () => {
+  it('renews a second call while a force close of the first is stuck and skips an overlapping run', async () => {
+    const s = await setup();
+    await s.publish('carol', ['audio']);
+    s.clock.now += 240_000;
+    await s.lease('carol', coverageFor(3, 'normal'), s.clock.now - 1);
+    const release = s.sfu.hold('closeTracks');
+
+    const running = sweep(s, () => true, [CALL, OTHER_CALL]);
+    await vi.waitFor(() => expect(s.sfu.count('closeTracks')).toBe(1));
+
+    expect((await leaseOfId(s, 'p-mallory'))?.expiresAtMs).toBe(s.clock.now + SFU_LEASE_MS);
+    expect((await leaseOfId(s, 'p-alice'))?.expiresAtMs).toBe(s.clock.now + SFU_LEASE_MS);
+    expect(await s.media.runMaintenance([])).toEqual({ expired: [], endCalls: [] });
+    expect(s.sfu.count('closeTracks')).toBe(1);
+    release();
+    expect((await running).expired).toEqual(['p-carol']);
+  });
+
+  it('records one overrun when a run overlaps one stuck on the sfu', async () => {
+    const s = await setup();
+    const bob = await s.publish('bob', ['audio']);
+    s.sfu.closesFail = true;
+    await s.media.closeParticipant(await s.participantOf('bob'), { tail: false });
+    s.clock.now += SFU_CLOSE_GRACE_MS;
+    const release = s.sfu.hold('getSession');
+
+    const first = s.media.runMaintenance([]);
+    await vi.waitFor(() => expect(s.sfu.count('getSession')).toBe(1));
+    await s.media.runMaintenance([]);
+    release();
+    await first;
+
+    expect(await commitmentsOf(s, 'bob')).toEqual([overrun(s)]);
+    expect(await s.sessionRow(bob)).toMatchObject({ closedAt: null, overrunUntil: s.clock.now + SFU_LEASE_MS });
+  });
+
+  it('backs off a session whose close keeps failing and a failing layer change', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] });
+    s.sfu.closesFail = true;
+    await s.media.closeParticipant(await s.participantOf('carol'), { tail: false });
+    await s.media.retryCloses();
+    const closes = s.sfu.count('closeTracks');
+    await s.media.retryCloses();
+    expect(s.sfu.count('closeTracks')).toBe(closes);
+
+    await s.meterAt(610 * GB);
+    s.sfu.failNext('updateRids');
+    await s.media.enforceLevel();
+    await s.media.enforceLevel();
+    expect(s.sfu.count('updateRids')).toBe(1);
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
+    await s.media.enforceLevel();
+    expect(s.sfu.ridUpdates).toEqual([expect.objectContaining({ sessionId: alice })]);
+    await s.media.retryCloses();
+    expect(s.sfu.count('closeTracks')).toBeGreaterThan(closes);
+  });
+
+  it('does not close healthy pulls again while an excess close is still unconfirmed', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.media.pull(s.actor('alice'), {
+      tracks: [
+        { userId: 'bob', kind: 'audio' },
+        { userId: 'bob', kind: 'camera' },
+        { userId: 'carol', kind: 'audio' },
+        { userId: 'carol', kind: 'camera' },
+      ],
+    });
+    await s.lease('alice', { audio: 1, video: 1 });
+    s.sfu.closesFail = true;
+    await sweep(s);
+    expect((await s.repository.openTracks(alice)).filter((track) => track.closeRequestedAt !== null).map((track) => track.mid)).toEqual(['102', '103']);
+
+    s.sfu.closesFail = false;
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
+    await s.lease('alice', { audio: 1, video: 1 });
+    await sweep(s);
+
+    expect((await s.repository.openTracks(alice)).map((track) => track.mid)).toEqual(['100', '101']);
+    expect(s.sfu.forceClosed(alice).filter((mid) => mid === '100' || mid === '101')).toEqual([]);
+  });
+
+  it('stores orphan tracks as close requests so a failed close is retried, charged and blocks joins', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    s.sfu.failAfterApplying('addRemoteTracks');
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] })).rejects.toMatchObject({ code: 'groupCall.sfuFailed' });
+    s.sfu.closesFail = true;
+
+    await s.media.retryCloses();
+
+    expect((await s.repository.openTracks(alice)).map((track) => [track.mid, track.direction, track.kind, track.closeRequestedAt])).toEqual([['100', 'pull', 'camera', s.clock.now]]);
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(true);
+    s.clock.now += SFU_CLOSE_GRACE_MS;
+    await s.media.runMaintenance([]);
+    expect(await commitmentsOf(s, 'alice')).toEqual([{ bytes: leaseBytes({ audio: 0, video: 1 }, SFU_LEASE_MS), expiresAt: s.clock.now + SFU_LEASE_MS + ANALYTICS_LAG_MS }]);
+    expect(await s.leases.grant(joinFor(s, 'zed'))).toBe(false);
+
+    s.sfu.closesFail = false;
+    s.clock.now += SFU_RETRY_BACKOFF_MAX_MS;
+    await s.media.runMaintenance([]);
+    expect(await s.repository.openTracks(alice)).toEqual([]);
+    expect(s.sfu.activeMids(alice)).toEqual([]);
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
+  });
+
+  it('counts a session the sfu no longer knows (404 or 410) as closed', async () => {
+    const s = await setup();
+    const { bob, carol } = await withPublishers(s);
+    s.sfu.closesFail = true;
+    await s.media.closeParticipant(await s.participantOf('bob'), { tail: false });
+    await s.media.closeParticipant(await s.participantOf('carol'), { tail: false });
+    s.sfu.missingSessions.set(bob, 404);
+    s.sfu.missingSessions.set(carol, 410);
+
+    await s.media.retryCloses();
+
+    for (const session of [bob, carol]) {
+      expect(await s.repository.openTracks(session)).toEqual([]);
+      expect((await s.sessionRow(session))?.closedAt).toBe(s.clock.now);
+    }
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
+  });
+
+  it('records the added coverage when another track of the session becomes overdue within the period', async () => {
+    const s = await setup();
+    await withPublishers(s);
+    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'bob', kind: 'camera' }] });
+    s.sfu.closesFail = true;
+    await s.media.close(s.actor('alice'), { mids: ['100'] });
+    s.clock.now += SFU_CLOSE_GRACE_MS;
+    await s.media.runMaintenance([]);
+    expect((await commitmentsOf(s, 'alice')).map((row) => row.bytes)).toEqual([leaseBytes({ audio: 1, video: 0 }, SFU_LEASE_MS)]);
+
+    s.clock.now += 10_000;
+    await s.media.close(s.actor('alice'), { mids: ['101'] });
+    s.clock.now += SFU_CLOSE_GRACE_MS;
+    await s.media.runMaintenance([]);
+
+    expect((await commitmentsOf(s, 'alice')).map((row) => row.bytes)).toEqual([leaseBytes({ audio: 1, video: 0 }, SFU_LEASE_MS), leaseBytes({ audio: 0, video: 1 }, SFU_LEASE_MS)]);
+  });
+});
+
 async function sessionFor(h: Harness, callId: string, userId: string): Promise<string> {
   const [participant] = (await liveRows(h, callId)).filter((row) => row.userId === userId);
   if (!participant) {
@@ -333,10 +495,43 @@ describe('group call maintenance in the service', () => {
     expect(await left).toEqual({ callId, reason: 'lease-expired' });
     expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id]);
     expect(await epochOf(h, callId)).toBe(epoch + 1);
-    expect(media(h).closed(carol.id, false)).toBe(true);
+    expect(media(h).closedParticipants.filter((closed) => closed.userId === carol.id)).toEqual([expect.objectContaining({ tail: false })]);
   });
 
-  it('stops renewing on a stale meter and drops the call when the leases end', async () => {
+  it('keeps a reported participant whose lease is in force again or whose call is back on direct', async () => {
+    const { h, alice, bob, carol, callId } = await sfuCall();
+    const rows = await liveRows(h, callId);
+    const reported = vi.spyOn(media(h), 'runMaintenance').mockResolvedValue({ expired: rows.map((row) => row.id), endCalls: [] });
+    await h.groupCallService.runMaintenance();
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id, carol.id]);
+
+    const aliceRow = rows.find((row) => row.userId === alice.id)!;
+    await h.groupCallRepository.setLease(aliceRow.id, null);
+    await h.groupCallRepository.setTopology(callId, 'direct');
+    reported.mockResolvedValue({ expired: [aliceRow.id], endCalls: [] });
+    await h.groupCallService.runMaintenance();
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toContain(alice.id);
+  });
+
+  it('skips a maintenance tick while the previous one is still running', async () => {
+    const { h } = await sfuCall();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = vi.spyOn(media(h), 'runMaintenance').mockImplementation(async () => {
+      await gate;
+      return { expired: [], endCalls: [] };
+    });
+    const first = h.groupCallService.runMaintenance();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    await h.groupCallService.runMaintenance();
+    expect(run).toHaveBeenCalledTimes(1);
+    release();
+    await first;
+  });
+
+  it('stops renewing on a stale meter and removes participants until the last one is alone on direct', async () => {
     const { h, alice, bob, carol, callId } = await sfuCall();
     const session = await sessionFor(h, callId, alice.id);
     staleMeter(h.realtimeQuota);
@@ -352,8 +547,15 @@ describe('group call maintenance in the service', () => {
     clock.now += 60_000;
     await h.groupCallService.runMaintenance();
 
-    expect((await h.groupCallRepository.findById(callId))?.endReason).toBe('completed');
     expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    const remaining = await liveRows(h, callId);
+    expect(remaining).toHaveLength(1);
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'active', topology: 'direct' });
+    expect(remaining.map((row) => row.leaseExpiresAt)).toEqual([null]);
+
+    clock.now += ALONE_TIMEOUT_MS;
+    await h.groupCallService.runMaintenance();
+    expect((await h.groupCallRepository.findById(callId))?.endReason).toBe('alone');
   });
 
   it('closes the sfu after a successful return to direct and stops renewing', async () => {

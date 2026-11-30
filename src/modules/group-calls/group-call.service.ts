@@ -39,7 +39,7 @@ import type {
   GroupCallStatePayload,
 } from './group-call.events.js';
 import { GroupKeyStore } from './group-call.key-store.js';
-import { leaseOf, type GroupCallRepository } from './group-call.repository.js';
+import { leaseInForce, leaseOf, type GroupCallRepository } from './group-call.repository.js';
 import { INITIAL_TOPOLOGY, stepTopology, type TopologyEvent, type TopologyState } from './group-call.topology.js';
 import {
   ALONE_TIMEOUT_MS,
@@ -47,6 +47,7 @@ import {
   MAX_GROUP_CALL_PARTICIPANTS,
   MAX_RINGING_ROOM_MEMBERS,
   MIGRATION_TIMEOUT_MS,
+  SFU_TOPOLOGIES,
   type GroupCallEndReason,
   type GroupCallMediaControl,
   type GroupCallRecord,
@@ -64,6 +65,10 @@ const DIRECT_ROUTES: GroupTopology[] = ['direct', 'to-direct'];
 const KEY_ROUTES: GroupTopology[] = ['sfu', 'to-direct'];
 
 export type GroupCallTarget = 'direct' | 'sfu';
+
+interface MediaCloseOptions {
+  closeMedia: boolean;
+}
 
 type RingEndReason = 'answered' | 'declined' | 'missed' | 'cancelled';
 
@@ -103,6 +108,7 @@ export class GroupCallService {
   private readonly relayedKeys = new GroupKeyStore();
   private readonly sfuSince = new Map<string, number>();
   private readonly incoming = new Map<string, GroupCallIncomingPayload>();
+  private maintaining = false;
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly push: CallPushNotifier | null;
@@ -441,6 +447,18 @@ export class GroupCallService {
   }
 
   async runMaintenance(): Promise<void> {
+    if (this.maintaining) {
+      return;
+    }
+    this.maintaining = true;
+    try {
+      await this.sweep();
+    } finally {
+      this.maintaining = false;
+    }
+  }
+
+  private async sweep(): Promise<void> {
     for (const call of await this.repository.findLive()) {
       if (call.state !== 'active') {
         continue;
@@ -528,7 +546,7 @@ export class GroupCallService {
       await this.guardedMaintenance(participantId, () => this.expireParticipant(participantId));
     }
     for (const { callId, reason } of endCalls) {
-      await this.guardedMaintenance(callId, () => this.queue.run(callId, () => this.endCall(callId, reason)));
+      await this.guardedMaintenance(callId, () => this.queue.run(callId, () => this.endCall(callId, reason, { closeMedia: false })));
     }
   }
 
@@ -540,9 +558,8 @@ export class GroupCallService {
     await this.queue.run(found.callId, async () => {
       const call = await this.repository.findById(found.callId);
       const participant = await this.repository.findParticipant(participantId);
-      const lease = participant ? leaseOf(participant) : null;
-      if (call?.state === 'active' && participant?.leftAt === null && (!lease || lease.expiresAtMs <= this.now())) {
-        await this.removeParticipant(call, participant, 'lease-expired');
+      if (call?.state === 'active' && SFU_TOPOLOGIES.has(call.topology) && participant?.leftAt === null && !leaseInForce(participant, this.now())) {
+        await this.removeParticipant(call, participant, 'lease-expired', { closeMedia: false });
       }
     });
   }
@@ -923,7 +940,12 @@ export class GroupCallService {
     await this.broadcastState(call.id);
   }
 
-  private async removeParticipant(call: GroupCallRecord, participant: GroupParticipantRecord, reason: GroupCallLeftReason): Promise<void> {
+  private async removeParticipant(
+    call: GroupCallRecord,
+    participant: GroupParticipantRecord,
+    reason: GroupCallLeftReason,
+    options: MediaCloseOptions = { closeMedia: true },
+  ): Promise<void> {
     const left = await this.repository.leave(participant.id, reason, this.nowIso());
     if (!left) {
       return;
@@ -931,11 +953,13 @@ export class GroupCallService {
     this.forgetParticipant(left.id);
     this.forgetRelays(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
-    await this.closeParticipantMedia(left, false);
+    if (options.closeMedia) {
+      await this.closeParticipantMedia(left, false);
+    }
     await this.dropRelayCredentials([left]);
     const remaining = await this.repository.activeParticipants(call.id);
     if (remaining.length === 0) {
-      await this.endCall(call.id, 'completed');
+      await this.endCall(call.id, 'completed', options);
       return;
     }
     if (remaining.length === 1) {
@@ -945,7 +969,7 @@ export class GroupCallService {
     await this.broadcastState(call.id);
   }
 
-  private async endCall(callId: string, reason: GroupCallEndReason): Promise<void> {
+  private async endCall(callId: string, reason: GroupCallEndReason, options: MediaCloseOptions = { closeMedia: true }): Promise<void> {
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
     const participants = await this.repository.activeParticipants(callId);
@@ -962,7 +986,9 @@ export class GroupCallService {
       this.forgetParticipant(participant.id);
     }
     this.limiter.forgetCall(callId);
-    await this.closeCallMedia(callId);
+    if (options.closeMedia) {
+      await this.closeCallMedia(callId);
+    }
     await this.dropRelayCredentials(participants);
     const payload = { callId, reason, endedAt: ended.endedAt ?? nowIso };
     for (const participant of participants) {

@@ -1,5 +1,5 @@
 import type { SessionDescription } from '@/modules/group-calls/group-call.types.js';
-import type { SfuProvider, SfuSessionTrack, SfuTrackResult, SfuTracksResponse } from '@/modules/group-calls/sfu-client.js';
+import { SfuHttpError, type SfuProvider, type SfuSessionTrack, type SfuTrackResult, type SfuTracksResponse } from '@/modules/group-calls/sfu-client.js';
 
 type Operation = keyof SfuProvider;
 
@@ -24,6 +24,7 @@ export class FakeSfu implements SfuProvider {
   readonly failingTrackNames = new Set<string>();
   readonly failingCloseMids = new Set<string>();
   readonly droppedSessions = new Set<string>();
+  readonly missingSessions = new Map<string, number>();
   closesFail = false;
   private readonly active = new Map<string, Map<string, 'local' | 'remote'>>();
   private readonly lateFailures = new Set<Operation>();
@@ -119,6 +120,10 @@ export class FakeSfu implements SfuProvider {
 
   async getSession(sessionId: string): Promise<SfuSessionTrack[]> {
     await this.enter('getSession');
+    const missing = this.missingSessions.get(sessionId);
+    if (missing !== undefined) {
+      throw new SfuHttpError(missing);
+    }
     const status = this.droppedSessions.has(sessionId) ? 'inactive' : 'active';
     return [...(this.active.get(sessionId)?.entries() ?? [])].map(([mid, location]) => ({ mid, status, location }));
   }

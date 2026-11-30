@@ -9,6 +9,19 @@ const REQUEST_TIMEOUT_MS = 5000;
 
 export const SFU_MAX_TRACKS_PER_REQUEST = 64;
 
+const SESSION_GONE_STATUSES = new Set([404, 410]);
+
+export class SfuHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`SFU request failed with status ${status}`);
+    this.name = 'SfuHttpError';
+  }
+}
+
+export function isSessionGone(error: unknown): boolean {
+  return error instanceof SfuHttpError && SESSION_GONE_STATUSES.has(error.status);
+}
+
 export interface SfuTrackResult {
   mid: string;
   trackName?: string;
@@ -123,7 +136,7 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
     });
     if (!response.ok) {
       logger.warn({ status: response.status }, 'SFU request failed');
-      throw new Error(`SFU request failed with status ${response.status}`);
+      throw new SfuHttpError(response.status);
     }
     const payload: unknown = await response.json();
     const { errorCode } = errorResponseSchema.parse(payload);

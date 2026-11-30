@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '@/modules/calls/turn-credentials.js';
 import { CAMERA_RIDS, type SessionDescription } from '@/modules/group-calls/group-call.types.js';
-import { createCloudflareSfuProvider, SFU_MAX_TRACKS_PER_REQUEST } from '@/modules/group-calls/sfu-client.js';
+import { createCloudflareSfuProvider, SFU_MAX_TRACKS_PER_REQUEST, SfuHttpError } from '@/modules/group-calls/sfu-client.js';
 
 const BASE = 'https://rtc.live.cloudflare.com/v1';
 const APP = '0123456789abcdef0123456789abcdef';
@@ -230,6 +230,17 @@ describe('cloudflare sfu provider', () => {
     await expect(sfu.getSession('s1')).rejects.toThrow();
     respond({ tracks: [{ trackName: 'a' }] });
     await expect(sfu.addRemoteTracks('s1', [])).rejects.toThrow();
+  });
+
+  it('surfaces the http status of a failed request in a typed error without the secret', async () => {
+    const { sfu, respond } = setup();
+    for (const status of [404, 410, 500]) {
+      respond({ errorDescription: 'gone' }, status);
+      const failure = await sfu.getSession('s1').catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(SfuHttpError);
+      expect((failure as SfuHttpError).status).toBe(status);
+      expect(String(failure)).not.toContain(SECRET);
+    }
   });
 
   it('fails on an http error without exposing the secret', async () => {

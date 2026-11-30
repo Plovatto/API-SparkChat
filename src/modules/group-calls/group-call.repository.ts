@@ -93,6 +93,11 @@ export function leaseOf(participant: GroupParticipantRecord): ParticipantLease |
   };
 }
 
+export function leaseInForce(participant: GroupParticipantRecord, nowMs: number): ParticipantLease | null {
+  const lease = leaseOf(participant);
+  return lease && lease.expiresAtMs > nowMs && lease.window.coveredUntil > nowMs ? lease : null;
+}
+
 function liveParticipant(participantId: string) {
   return and(eq(groupCallParticipants.id, participantId), isNull(groupCallParticipants.leftAt));
 }
@@ -472,6 +477,13 @@ export class GroupCallRepository implements SfuUsageSource {
   async findParticipant(participantId: string): Promise<GroupParticipantRecord | null> {
     const [row] = await this.db.select().from(groupCallParticipants).where(eq(groupCallParticipants.id, participantId));
     return row ? toParticipantRecord(row) : null;
+  }
+
+  async reopenForClose(sessionId: string, nowMs: number): Promise<void> {
+    await this.db
+      .update(groupCallSfuSessions)
+      .set({ closedAt: null, closeRequestedAt: nowMs })
+      .where(and(eq(groupCallSfuSessions.id, sessionId), isNotNull(groupCallSfuSessions.closedAt)));
   }
 
   async setOverrunUntil(sessionId: string, untilMs: number): Promise<void> {

@@ -4,18 +4,18 @@ import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
 import type { CallBudget } from '../calls/index.js';
 import type { QuotaLevel } from '../realtime-quota/index.js';
-import { leaseOf, type GroupCallRepository } from './group-call.repository.js';
+import { leaseInForce, leaseOf, type GroupCallRepository } from './group-call.repository.js';
 import {
   CAMERA_RIDS,
   MAX_LAYER_UPDATES_PER_REQUEST,
   MAX_PULLS_PER_REQUEST,
+  SFU_TOPOLOGIES,
   type CallSerializer,
   type CountedPull,
   type GroupCallMediaControl,
   type GroupCallMediaRoutes,
   type GroupCallRecord,
   type GroupParticipantRecord,
-  type GroupTopology,
   type LeaseGrantResult,
   type LeaseHolder,
   type MaintainedCall,
@@ -32,7 +32,7 @@ import {
   type SfuTrackRecord,
   type SimulcastLayer,
 } from './group-call.types.js';
-import { SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuSessionTrack, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
+import { isSessionGone, SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuSessionTrack, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
 import {
   commitmentBytes,
   coverageFor,
@@ -48,7 +48,10 @@ import {
 } from './sfu-lease.js';
 import { assertAnswer, assertOffer, assertPublishOffer } from './sfu-sdp.js';
 
-const SFU_TOPOLOGIES = new Set<GroupTopology>(['sfu', 'to-direct']);
+export const SFU_RETRY_BACKOFF_BASE_MS = 2000;
+export const SFU_RETRY_BACKOFF_MAX_MS = 60_000;
+const ORPHAN_TRACK_NAME = 'orphan';
+const CLOSE_RETRY_PREFIX = 'close:';
 const VIDEO_KINDS = new Set<SfuTrackKind>(['camera', 'screen']);
 const NO_COVERAGE: LeaseCoverage = { audio: 0, video: 0 };
 
@@ -100,7 +103,8 @@ function invalidPayload(): AppError {
 }
 
 function excessPulls(pulls: CountedPull[], allowed: number): SfuTrackRecord[] {
-  const excess = pulls.length - allowed;
+  const pending = pulls.filter((pull) => pull.track.closeRequestedAt !== null).length;
+  const excess = pulls.length - allowed - pending;
   if (excess <= 0) {
     return [];
   }
@@ -123,6 +127,9 @@ function bySession<T extends { sessionId: string }>(items: T[]): Map<string, T[]
 export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRoutes {
   private readonly queue = new KeyedSerialQueue();
   private readonly suspects = new Map<string, { participantId: string; since: number }>();
+  private readonly backoff = new Map<string, { failures: number; nextAt: number }>();
+  private readonly overrunCovered = new Map<string, LeaseCoverage>();
+  private maintaining = false;
   private readonly now: () => number;
 
   constructor(
@@ -362,28 +369,29 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   }
 
   async runMaintenance(liveCalls: MaintainedCall[], options: { serialize?: CallSerializer } = {}): Promise<MediaMaintenanceResult> {
-    const serialize: CallSerializer = options.serialize ?? ((_callId, task) => task());
-    const result: MediaMaintenanceResult = { expired: [], endCalls: [] };
-    for (const entry of liveCalls) {
-      await this.guarded('Group call media maintenance failed', async () => {
-        const outcome = await serialize(entry.call.id, () => this.maintainCall(entry));
-        result.expired.push(...outcome.expired);
-        if (outcome.end) {
-          result.endCalls.push({ callId: entry.call.id, reason: 'quota-exhausted' });
-        }
-      });
+    if (this.maintaining) {
+      return { expired: [], endCalls: [] };
     }
-    await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
-    await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
-    await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
-    return result;
+    this.maintaining = true;
+    try {
+      return await this.maintain(liveCalls, options.serialize ?? ((_callId, task) => task()));
+    } finally {
+      this.maintaining = false;
+    }
   }
 
   async retryCloses(): Promise<void> {
     const retried = new Set<string>();
     for (const session of await this.repository.overdueSessions(this.now())) {
       retried.add(session.id);
-      await this.guarded('Failed to retry an sfu close', () => this.queue.run(session.participantId, () => this.retrySession(session.id)));
+      await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`,'Failed to retry an sfu close', () =>
+        this.queue.run(session.participantId, () => this.retrySession(session.id)),
+      );
+    }
+    for (const key of [...this.backoff.keys()]) {
+      if (key.startsWith(CLOSE_RETRY_PREFIX) && !retried.has(key.slice(CLOSE_RETRY_PREFIX.length))) {
+        this.backoff.delete(key);
+      }
     }
     await this.reconcileSuspects(retried);
   }
@@ -425,20 +433,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     if (found.call.state !== 'active' || !SFU_TOPOLOGIES.has(found.call.topology)) {
       throw AppError.of('groupCall.invalidState');
     }
-    if (needsLease && !this.leaseInForce(found.participant)) {
+    if (needsLease && !leaseInForce(found.participant, this.now())) {
       throw AppError.of('groupCall.leaseUnavailable');
     }
     return found;
   }
 
-  private leaseInForce(participant: GroupParticipantRecord): ParticipantLease | null {
-    const lease = leaseOf(participant);
-    const now = this.now();
-    return lease && lease.expiresAtMs > now && lease.window.coveredUntil > now ? lease : null;
-  }
-
   private requireCoverage(participant: GroupParticipantRecord, open: LeaseCoverage, requested: LeaseCoverage): void {
-    const lease = this.leaseInForce(participant);
+    const lease = leaseInForce(participant, this.now());
     if (!lease || open.audio + requested.audio > lease.window.coverage.audio || open.video + requested.video > lease.window.coverage.video) {
       throw AppError.of('groupCall.leaseUnavailable');
     }
@@ -548,71 +550,37 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     }
   }
 
-  private async retrySession(sessionId: string): Promise<void> {
-    const session = await this.repository.findSession(sessionId);
-    if (!session || session.closedAt !== null) {
-      return;
-    }
-    const whole = session.closeRequestedAt !== null;
-    const open = await this.repository.openTracks(session.id);
-    const pending = whole ? open : open.filter((track) => track.closeRequestedAt !== null);
-    await this.forceCloseTracks(session.id, pending);
-    const stillOpen = await this.repository.openTracks(session.id);
-    const failed = stillOpen.filter((track) => pending.some((candidate) => candidate.id === track.id));
-    if ((failed.length > 0 || this.suspects.has(session.id)) && !(await this.reconcile(session.id, failed))) {
-      return;
-    }
-    if (whole && (await this.repository.openTracks(session.id)).length === 0) {
-      await this.repository.markSessionClosed(session.id, this.now());
-    }
-  }
-
-  private async reconcile(sessionId: string, unconfirmed: SfuTrackRecord[]): Promise<boolean> {
-    let reported: SfuSessionTrack[];
-    try {
-      reported = await this.sfu.getSession(sessionId);
-    } catch (err) {
-      logger.warn({ err, sessionId }, 'Failed to read an sfu session; its closes stay requested');
-      return false;
-    }
-    const active = reported.filter((track) => track.status !== 'inactive');
-    const gone = unconfirmed.filter((track) => !active.some((reportedTrack) => reportedTrack.mid === track.mid));
-    await this.repository.markClosed(
-      gone.map((track) => track.id),
-      this.now(),
-    );
-    const rows = await this.repository.openTracks(sessionId);
-    const orphans = active.filter((track) => !rows.some((row) => row.mid === track.mid)).map((track) => track.mid);
-    if (orphans.length === 0) {
-      return true;
-    }
-    try {
-      const response = await this.sfu.closeTracks(sessionId, orphans);
-      return orphans.every((mid) => succeeded(response.tracks.find((result) => result.mid === mid)));
-    } catch (err) {
-      logger.warn({ err, sessionId }, 'Failed to force close unrecorded sfu tracks');
-      return false;
-    }
-  }
-
-  private async reconcileSuspects(skip: Set<string>): Promise<void> {
-    for (const [sessionId, suspect] of [...this.suspects]) {
-      if (skip.has(sessionId)) {
-        continue;
-      }
-      await this.guarded('Failed to reconcile an sfu session', async () => {
-        const settled = await this.queue.run(suspect.participantId, () => this.reconcile(sessionId, []));
-        if (settled && this.now() - suspect.since >= SFU_CLOSE_GRACE_MS) {
-          this.suspects.delete(sessionId);
+  private async maintain(liveCalls: MaintainedCall[], serialize: CallSerializer): Promise<MediaMaintenanceResult> {
+    const result: MediaMaintenanceResult = { expired: [], endCalls: [] };
+    const expiring: GroupParticipantRecord[] = [];
+    const kept: string[] = [];
+    for (const entry of liveCalls) {
+      await this.guarded('Group call media maintenance failed', async () => {
+        const outcome = await serialize(entry.call.id, () => this.leaseStep(entry));
+        expiring.push(...outcome.expired);
+        kept.push(...outcome.kept);
+        if (outcome.end) {
+          result.endCalls.push({ callId: entry.call.id, reason: 'quota-exhausted' });
         }
       });
     }
+    for (const participant of expiring) {
+      result.expired.push(participant.id);
+      await this.guarded('Failed to close the media of an expired participant', () => this.closeParticipant(participant, { tail: false }));
+    }
+    for (const participantId of kept) {
+      await this.guarded('Failed to close pulls beyond the lease', () => this.queue.run(participantId, () => this.closeExcessPulls(participantId)));
+    }
+    await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
+    await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
+    await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
+    return result;
   }
 
-  private async maintainCall({ call: listed, live }: MaintainedCall): Promise<{ expired: string[]; end: boolean }> {
+  private async leaseStep({ call: listed, live }: MaintainedCall): Promise<{ expired: GroupParticipantRecord[]; kept: string[]; end: boolean }> {
     const call = await this.repository.findById(listed.id);
     if (!call || call.state !== 'active') {
-      return { expired: [], end: false };
+      return { expired: [], kept: [], end: false };
     }
     const onSfu = SFU_TOPOLOGIES.has(call.topology);
     const { level } = await this.budget.snapshot();
@@ -622,21 +590,15 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         await this.renew(participant, participants.length, level);
       }
     }
-    const expired: string[] = [];
-    for (const participant of await this.repository.activeParticipants(call.id)) {
-      if (onSfu && !this.leaseInForce(participant)) {
-        await this.closeParticipant(participant, { tail: false });
-        expired.push(participant.id);
-        continue;
-      }
-      await this.queue.run(participant.id, () => this.closeExcessPulls(participant));
-    }
-    return { expired, end: onSfu && !videoAllowed(level) };
+    const refreshed = await this.repository.activeParticipants(call.id);
+    const expired = onSfu ? refreshed.filter((participant) => !leaseInForce(participant, this.now())) : [];
+    const kept = refreshed.filter((participant) => !expired.includes(participant)).map((participant) => participant.id);
+    return { expired, kept, end: onSfu && !videoAllowed(level) };
   }
 
   private async renew(participant: GroupParticipantRecord, activeCount: number, level: QuotaLevel): Promise<void> {
-    const current = this.leaseInForce(participant);
     const now = this.now();
+    const current = leaseInForce(participant, now);
     if (!current || current.expiresAtMs - now > SFU_RENEW_BEFORE_EXPIRY_MS) {
       return;
     }
@@ -649,8 +611,12 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     }
   }
 
-  private async closeExcessPulls(participant: GroupParticipantRecord): Promise<void> {
-    const coverage = this.leaseInForce(participant)?.window.coverage ?? NO_COVERAGE;
+  private async closeExcessPulls(participantId: string): Promise<void> {
+    const participant = await this.repository.findParticipant(participantId);
+    if (!participant || participant.leftAt !== null) {
+      return;
+    }
+    const coverage = leaseInForce(participant, this.now())?.window.coverage ?? NO_COVERAGE;
     const pulls = await this.repository.countedPulls(participant.id);
     const excess = [
       ...excessPulls(
@@ -667,20 +633,123 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     }
   }
 
+  private async retrySession(sessionId: string): Promise<boolean> {
+    const session = await this.repository.findSession(sessionId);
+    if (!session || session.closedAt !== null) {
+      return true;
+    }
+    const whole = session.closeRequestedAt !== null;
+    const open = await this.repository.openTracks(session.id);
+    const pending = whole ? open : open.filter((track) => track.closeRequestedAt !== null);
+    await this.forceCloseTracks(session.id, pending);
+    const stillOpen = await this.repository.openTracks(session.id);
+    const failed = stillOpen.filter((track) => pending.some((candidate) => candidate.id === track.id));
+    if ((failed.length > 0 || this.suspects.has(session.id)) && !(await this.reconcile(session, failed))) {
+      return false;
+    }
+    return this.closeIfDone(session.id);
+  }
+
+  private async reconcile(session: SfuSessionRecord, unconfirmed: SfuTrackRecord[]): Promise<boolean> {
+    let reported: SfuSessionTrack[];
+    try {
+      reported = await this.sfu.getSession(session.id);
+    } catch (err) {
+      if (!isSessionGone(err)) {
+        logger.warn({ err, sessionId: session.id }, 'Failed to read an sfu session; its closes stay requested');
+        return false;
+      }
+      reported = [];
+    }
+    const active = reported.filter((track) => track.status !== 'inactive');
+    const gone = unconfirmed.filter((track) => !active.some((reportedTrack) => reportedTrack.mid === track.mid));
+    await this.repository.markClosed(
+      gone.map((track) => track.id),
+      this.now(),
+    );
+    const rows = await this.repository.openTracks(session.id);
+    const orphans = active.filter((track) => !rows.some((row) => row.mid === track.mid));
+    if (orphans.length === 0) {
+      return true;
+    }
+    return this.closeOrphans(session, orphans);
+  }
+
+  private async closeOrphans(session: SfuSessionRecord, orphans: SfuSessionTrack[]): Promise<boolean> {
+    const now = this.now();
+    const rows: NewSfuTrack[] = orphans.map((orphan) => ({
+      id: randomUUID(),
+      sessionId: session.id,
+      callId: session.callId,
+      direction: orphan.location === 'local' ? 'publish' : 'pull',
+      kind: 'camera',
+      mid: orphan.mid,
+      trackName: ORPHAN_TRACK_NAME,
+      sourceTrackId: null,
+      rid: null,
+      createdAt: now,
+    }));
+    await this.repository.insertTracks(rows);
+    await this.repository.reopenForClose(session.id, now);
+    const tracks = (await this.repository.openTracks(session.id)).filter((track) => rows.some((row) => row.id === track.id));
+    await this.forceCloseTracks(session.id, tracks);
+    const open = await this.repository.openTracks(session.id);
+    return !open.some((track) => rows.some((row) => row.id === track.id));
+  }
+
+  private async closeIfDone(sessionId: string): Promise<boolean> {
+    const session = await this.repository.findSession(sessionId);
+    if (!session || session.closedAt !== null || session.closeRequestedAt === null) {
+      return true;
+    }
+    if ((await this.repository.openTracks(sessionId)).length > 0) {
+      return false;
+    }
+    await this.repository.markSessionClosed(sessionId, this.now());
+    return true;
+  }
+
+  private async reconcileSuspects(skip: Set<string>): Promise<void> {
+    for (const [sessionId, suspect] of [...this.suspects]) {
+      if (skip.has(sessionId)) {
+        continue;
+      }
+      await this.withBackoff(`suspect:${sessionId}`, 'Failed to reconcile an sfu session', async () => {
+        const settled = await this.queue.run(suspect.participantId, async () => {
+          const session = await this.repository.findSession(sessionId);
+          return !session || ((await this.reconcile(session, [])) && (await this.closeIfDone(sessionId)));
+        });
+        if (settled && this.now() - suspect.since >= SFU_CLOSE_GRACE_MS) {
+          this.suspects.delete(sessionId);
+        }
+        return settled;
+      });
+    }
+  }
+
   private async recordOverruns(): Promise<void> {
     const now = this.now();
     const before = now - SFU_CLOSE_GRACE_MS;
-    for (const session of await this.repository.overdueSessions(before)) {
-      if (session.overrunUntil !== null && session.overrunUntil > now) {
-        continue;
+    const sessions = await this.repository.overdueSessions(before);
+    for (const sessionId of [...this.overrunCovered.keys()]) {
+      if (!sessions.some((session) => session.id === sessionId)) {
+        this.overrunCovered.delete(sessionId);
       }
+    }
+    for (const session of sessions) {
       await this.guarded('Failed to record an sfu overrun', async () => {
         const coverage = await this.overrunCoverage(session, before);
-        if (coverage.audio + coverage.video === 0) {
+        const inPeriod = session.overrunUntil !== null && session.overrunUntil > now;
+        const covered = inPeriod ? (this.overrunCovered.get(session.id) ?? NO_COVERAGE) : NO_COVERAGE;
+        const added = { audio: Math.max(0, coverage.audio - covered.audio), video: Math.max(0, coverage.video - covered.video) };
+        if (added.audio + added.video === 0) {
           return;
         }
-        await this.leases.recordOverrun(session.userId, coverage);
-        await this.repository.setOverrunUntil(session.id, now + SFU_LEASE_MS);
+        await this.leases.recordOverrun(session.userId, added);
+        if (!inPeriod) {
+          await this.repository.setOverrunUntil(session.id, now + SFU_LEASE_MS);
+        }
+        this.overrunCovered.set(session.id, { audio: Math.max(covered.audio, coverage.audio), video: Math.max(covered.video, coverage.video) });
       });
     }
   }
@@ -705,15 +774,17 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       ({ track }) => track.kind === 'camera' && track.rid === CAMERA_RIDS.high && track.closeRequestedAt === null,
     );
     for (const [sessionId, group] of bySession(pulls.map((pull) => ({ ...pull, sessionId: pull.track.sessionId })))) {
-      await this.guarded('Failed to move sfu camera pulls to the low layer', async () => {
+      await this.withBackoff(`rids:${sessionId}`, 'Failed to move sfu camera pulls to the low layer', async () => {
         const results = await this.sfu.updateRids(
           sessionId,
           group.map((pull) => ({ mid: pull.track.mid, sessionId: pull.publisherSessionId, trackName: pull.publisherTrackName, preferredRid: CAMERA_RIDS.low })),
         );
+        const lowered = group.filter((pull) => succeeded(results.find((result) => result.mid === pull.track.mid)));
         await this.repository.setRid(
-          group.filter((pull) => succeeded(results.find((result) => result.mid === pull.track.mid))).map((pull) => pull.track.id),
+          lowered.map((pull) => pull.track.id),
           CAMERA_RIDS.low,
         );
+        return lowered.length === group.length;
       });
     }
   }
@@ -724,6 +795,25 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         await this.guarded('Failed to force close an sfu session at the hard stop', () => this.queue.run(session.participantId, () => this.closeSession(session)));
       }
     }
+  }
+
+  private async withBackoff(key: string, message: string, task: () => Promise<boolean>): Promise<void> {
+    const previous = this.backoff.get(key);
+    if (previous && previous.nextAt > this.now()) {
+      return;
+    }
+    let settled = false;
+    try {
+      settled = await task();
+    } catch (err) {
+      logger.error({ err }, message);
+    }
+    if (settled) {
+      this.backoff.delete(key);
+      return;
+    }
+    const failures = (previous?.failures ?? 0) + 1;
+    this.backoff.set(key, { failures, nextAt: this.now() + Math.min(SFU_RETRY_BACKOFF_MAX_MS, SFU_RETRY_BACKOFF_BASE_MS * 2 ** (failures - 1)) });
   }
 
   private async guarded(message: string, task: () => Promise<unknown>): Promise<void> {
