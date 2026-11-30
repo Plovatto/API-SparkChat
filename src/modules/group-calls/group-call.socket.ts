@@ -1,8 +1,18 @@
 import { z } from 'zod';
 import { registerClientEvents, registerServerEvents } from '../../docs/socket-registry.js';
 import type { AppSocket } from '../../sockets/events.js';
-import { callIdSchema, createSequentialHandler, deviceSchema, kindSchema, mediaStateSchema } from '../calls/index.js';
+import {
+  callIdSchema,
+  createSequentialHandler,
+  deviceSchema,
+  iceServerSchema,
+  kindSchema,
+  mediaStateSchema,
+  relayedSignalSchema,
+  signalPayloadSchema,
+} from '../calls/index.js';
 import type { GroupCallService } from './group-call.service.js';
+import { MAX_GROUP_CALL_PARTICIPANTS, MAX_KEY_ENVELOPE_LENGTH } from './group-call.types.js';
 
 export interface GroupCallSocketDeps {
   groupCallService: GroupCallService;
@@ -14,10 +24,27 @@ const callIdPayloadSchema = z.object({ callId: callIdSchema });
 const heartbeatPayloadSchema = z.object({
   callId: callIdSchema,
   device: deviceSchema,
-  relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho na conexão direta' }),
+  relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho na conexão direta. false revoga as credenciais TURN dele nesta chamada' }),
   media: mediaStateSchema.optional(),
 });
 const syncPayloadSchema = z.object({ device: deviceSchema.optional() }).optional();
+
+const keyEnvelopeSchema = z
+  .string()
+  .min(1)
+  .max(MAX_KEY_ENVELOPE_LENGTH)
+  .openapi({ description: 'Chave de mídia de quem envia, cifrada para um destinatário; texto opaco para o servidor, no máximo 2 KB' });
+const epochSchema = z.number().int().nonnegative();
+const keysPayloadSchema = z.object({
+  callId: callIdSchema,
+  epoch: epochSchema,
+  envelopes: z
+    .array(z.object({ to: z.string().trim().min(1), envelope: keyEnvelopeSchema }))
+    .min(1)
+    .max(MAX_GROUP_CALL_PARTICIPANTS - 1)
+    .refine((envelopes) => new Set(envelopes.map((entry) => entry.to)).size === envelopes.length),
+});
+const topologyReadyPayloadSchema = z.object({ callId: callIdSchema, topology: z.enum(['direct', 'sfu']) });
 
 const originSchema = z.enum(['room', 'private']);
 const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
@@ -32,11 +59,25 @@ registerClientEvents('group-calls', {
   'group-call:leave': callIdPayloadSchema,
   'group-call:heartbeat': heartbeatPayloadSchema,
   'group-call:sync': syncPayloadSchema,
+  'group-call:signal': signalPayloadSchema,
+  'group-call:keys': keysPayloadSchema,
+  'group-call:topology-ready': topologyReadyPayloadSchema,
+  'group-call:ice-servers': callIdPayloadSchema,
 });
 
 registerServerEvents(
   'group-calls',
-  ['group-call:incoming', 'group-call:state', 'group-call:ended', 'group-call:left', 'group-call:transferred', 'group-call:ring-ended'],
+  [
+    'group-call:incoming',
+    'group-call:state',
+    'group-call:ended',
+    'group-call:left',
+    'group-call:transferred',
+    'group-call:ring-ended',
+    'group-call:signal',
+    'group-call:keys',
+    'group-call:ice-servers-result',
+  ],
   {
     'group-call:incoming': z.object({
       callId: callIdSchema,
@@ -72,6 +113,9 @@ registerServerEvents(
     'group-call:left': z.object({ callId: callIdSchema, reason: leftReasonSchema }),
     'group-call:transferred': callIdPayloadSchema,
     'group-call:ring-ended': callIdPayloadSchema,
+    'group-call:signal': relayedSignalSchema,
+    'group-call:keys': z.object({ callId: callIdSchema, epoch: epochSchema, from: z.string(), envelope: keyEnvelopeSchema }),
+    'group-call:ice-servers-result': z.object({ callId: callIdSchema, iceServers: z.array(iceServerSchema), expiresAt: z.string(), degrade: degradeSchema }),
   },
 );
 
@@ -106,6 +150,25 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
     handle('group-call:sync', (actor) => {
       const device = syncPayloadSchema.parse(payload)?.device;
       return groupCallService.sync(actor, device ? { device } : {});
+    });
+  });
+
+  socket.on('group-call:signal', (payload) => {
+    handle('group-call:signal', (actor) => groupCallService.signal(actor, signalPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:keys', (payload) => {
+    handle('group-call:keys', (actor) => groupCallService.keys(actor, keysPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:topology-ready', (payload) => {
+    handle('group-call:topology-ready', (actor) => groupCallService.topologyReady(actor, topologyReadyPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:ice-servers', (payload) => {
+    handle('group-call:ice-servers', async (actor) => {
+      const result = await groupCallService.iceServers(actor, callIdPayloadSchema.parse(payload).callId);
+      socket.emit('group-call:ice-servers-result', result);
     });
   });
 }

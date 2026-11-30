@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { logger } from '../../config/logger.js';
+import type { CallBudget } from './call-budget.js';
 import type { IceServer } from './call.types.js';
 
 const CLOUDFLARE_TURN_BASE_URL = 'https://rtc.live.cloudflare.com/v1/turn/keys';
@@ -91,4 +92,36 @@ export function createCloudflareTurnProvider({ keyId, apiToken, fetchImpl = fetc
       }
     },
   };
+}
+
+export async function issueCommittedCredential(provider: TurnProvider, budget: CallBudget, userId: string, ttlSeconds: number): Promise<TurnCredential | null> {
+  let commitmentId: string | null = null;
+  try {
+    commitmentId = await budget.commitRelay(userId);
+    if (!commitmentId) {
+      return null;
+    }
+    return await provider.generate(ttlSeconds);
+  } catch (err) {
+    logger.warn({ err: describeError(err), userId }, 'TURN credential issuance failed');
+    if (commitmentId) {
+      await budget.releaseRelay(commitmentId).catch((releaseError: unknown) => {
+        logger.warn({ err: describeError(releaseError), userId }, 'TURN commitment release failed');
+      });
+    }
+    return null;
+  }
+}
+
+export async function revokeUsernames(provider: TurnProvider, usernames: string[]): Promise<string[]> {
+  const results = await Promise.allSettled(usernames.map((username) => provider.revoke(username)));
+  return usernames.filter((_, index) => results[index]?.status === 'rejected');
+}
+
+export function splitUsernames(stored: string | null): string[] {
+  return stored ? stored.split(',').filter((name) => name.length > 0) : [];
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : 'unknown';
 }

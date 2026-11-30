@@ -4,8 +4,19 @@ export { CallRateLimiter } from './call.rate-limiter.js';
 export { CallRepository } from './call.repository.js';
 export { CallService } from './call.service.js';
 export type { CallActor, CallPushNotifier } from './call.service.js';
-export { callIdSchema, createSequentialHandler, deviceSchema, kindSchema, mediaStateSchema, registerCallSocketHandlers } from './call.socket.js';
-export { CALL_ID_PATTERN, HEARTBEAT_TIMEOUT_MS, MAX_CALL_DURATION_MS, RING_TIMEOUT_MS } from './call.types.js';
-export type { CallKind, CallRecord, GroupCallBridge } from './call.types.js';
-export { createCloudflareTurnProvider } from './turn-credentials.js';
-export type { TurnProvider } from './turn-credentials.js';
+export { SignalQueue } from './call.signal-queue.js';
+export {
+  callIdSchema,
+  createSequentialHandler,
+  deviceSchema,
+  iceServerSchema,
+  kindSchema,
+  mediaStateSchema,
+  registerCallSocketHandlers,
+  relayedSignalSchema,
+  signalPayloadSchema,
+} from './call.socket.js';
+export { CALL_ID_PATTERN, HEARTBEAT_TIMEOUT_MS, MAX_CALL_DURATION_MS, RING_TIMEOUT_MS, TURN_TTL_SECONDS } from './call.types.js';
+export type { CallKind, CallRecord, GroupCallBridge, IceServer } from './call.types.js';
+export { createCloudflareTurnProvider, issueCommittedCredential, revokeUsernames, splitUsernames, STUN_ONLY_SERVERS } from './turn-credentials.js';
+export type { TurnCredential, TurnProvider } from './turn-credentials.js';

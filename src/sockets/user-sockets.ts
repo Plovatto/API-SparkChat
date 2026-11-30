@@ -14,6 +14,10 @@ export function emitToUser(io: AppServer, userId: string) {
   return io.to(userRoom(userId));
 }
 
+export function isUserSocket(io: AppServer, socketId: string, userId: string): boolean {
+  return io.sockets.sockets.get(socketId)?.data.userId === userId;
+}
+
 export function listUserSockets(io: AppServer, userId: string): AppSocket[] {
   const socketIds = io.sockets.adapter.rooms.get(userRoom(userId));
   if (!socketIds) {

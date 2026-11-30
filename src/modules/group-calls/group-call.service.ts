@@ -3,10 +3,16 @@ import { logger } from '../../config/logger.js';
 import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
 import type { AppServer } from '../../sockets/events.js';
-import { emitToUser, userRoom } from '../../sockets/user-sockets.js';
+import { emitToUser, isUserSocket, userRoom } from '../../sockets/user-sockets.js';
 import {
+  issueCommittedCredential,
   MAX_CALL_DURATION_MS,
+  revokeUsernames,
   RING_TIMEOUT_MS,
+  SignalQueue,
+  splitUsernames,
+  STUN_ONLY_SERVERS,
+  TURN_TTL_SECONDS,
   type CallActor,
   type CallBudget,
   type CallKind,
@@ -14,11 +20,18 @@ import {
   type CallPushNotifier,
   type CallRateLimiter,
   type CallService,
+  type TurnCredential,
   type TurnProvider,
 } from '../calls/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
 import { ASSISTANT_USER_ID } from '../users/index.js';
-import type { GroupCallLeftReason, GroupCallStatePayload } from './group-call.events.js';
+import type {
+  GroupCallIceServersPayload,
+  GroupCallKeyEnvelope,
+  GroupCallLeftReason,
+  GroupCallReadyTopology,
+  GroupCallStatePayload,
+} from './group-call.events.js';
 import { leaseOf, type GroupCallRepository } from './group-call.repository.js';
 import { INITIAL_TOPOLOGY, stepTopology, type TopologyEvent, type TopologyState } from './group-call.topology.js';
 import {
@@ -26,19 +39,31 @@ import {
   GROUP_HEARTBEAT_LIVENESS_MS,
   MAX_GROUP_CALL_PARTICIPANTS,
   MAX_RINGING_ROOM_MEMBERS,
+  MIGRATION_TIMEOUT_MS,
   type GroupCallEndReason,
   type GroupCallMediaControl,
   type GroupCallRecord,
   type GroupParticipantRecord,
+  type GroupTopology,
   type ParticipantLease,
 } from './group-call.types.js';
 import { degradeFor, SFU_CLOSE_GRACE_MS } from './sfu-lease.js';
 
 const MAINTENANCE_INTERVAL_MS = 2000;
+const REVOKE_SWEEP_BATCH = 50;
+const DIRECT_ROUTES: GroupTopology[] = ['direct', 'to-direct'];
+const KEY_ROUTES: GroupTopology[] = ['sfu', 'to-direct'];
 
 export type GroupCallTarget = 'direct' | 'sfu';
 
 type RingEndReason = 'answered' | 'declined' | 'missed' | 'cancelled';
+
+interface RelayContext {
+  call: GroupCallRecord;
+  sender: GroupParticipantRecord;
+  participants: GroupParticipantRecord[];
+  peers: GroupParticipantRecord[];
+}
 
 export interface GroupCallServiceOptions {
   enabled: boolean;
@@ -53,6 +78,8 @@ export class GroupCallService {
   private readonly bindings = new Map<string, string>();
   private readonly beats = new Map<string, number>();
   private readonly mediaStates = new Map<string, CallMediaState>();
+  private readonly signalQueue = new SignalQueue();
+  private readonly sfuSince = new Map<string, number>();
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly push: CallPushNotifier | null;
@@ -181,11 +208,93 @@ export class GroupCallService {
       }
       const nowMs = this.now();
       this.beats.set(participant.id, nowMs);
+      this.signalQueue.drop(call.id, participant.id);
       await this.repository.touchHeartbeat(participant.id, new Date(nowMs).toISOString());
+      if (input.relayed === false) {
+        await this.dropRelayCredentials([participant]);
+      }
       if (input.media && this.rememberMedia(participant.id, input.media)) {
         await this.broadcastState(call.id);
       }
     });
+  }
+
+  async signal(actor: CallActor, input: { callId: string; to: string; envelope: string }): Promise<void> {
+    this.requireEnabled();
+    await this.queue.run(input.callId, async () => {
+      const { call, sender, peers } = await this.requireRelayContext(actor, input.callId);
+      await this.requireTopology(call, DIRECT_ROUTES);
+      const peer = requireRecipient(peers, input.to);
+      if (!this.limiter.trySignal(call.id)) {
+        throw AppError.of('call.rateLimited');
+      }
+      const nowMs = this.now();
+      this.beats.set(sender.id, nowMs);
+      const payload = { callId: call.id, from: actor.userId, envelope: input.envelope };
+      this.signalQueue.deliver(peer.id, payload, { socketId: this.reachableSocket(peer), lastBeatAt: this.lastBeatOf(peer), now: nowMs }, (socketId) => {
+        this.io.to(socketId).emit('group-call:signal', payload);
+      });
+    });
+  }
+
+  async keys(actor: CallActor, input: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }): Promise<void> {
+    this.requireEnabled();
+    await this.queue.run(input.callId, async () => {
+      const { call, peers } = await this.requireRelayContext(actor, input.callId);
+      await this.requireTopology(call, KEY_ROUTES);
+      if (input.epoch !== call.epoch) {
+        throw AppError.of('groupCall.staleEpoch');
+      }
+      const deliveries = input.envelopes.map(({ to, envelope }) => ({ peer: requireRecipient(peers, to), envelope }));
+      for (const { peer, envelope } of deliveries) {
+        const socketId = this.reachableSocket(peer);
+        if (socketId !== null) {
+          this.io.to(socketId).emit('group-call:keys', { callId: call.id, epoch: call.epoch, from: actor.userId, envelope });
+        }
+      }
+    });
+  }
+
+  async topologyReady(actor: CallActor, input: { callId: string; topology: GroupCallReadyTopology }): Promise<void> {
+    this.requireEnabled();
+    await this.queue.run(input.callId, async () => {
+      const { call, sender, participants } = await this.requireRelayContext(actor, input.callId);
+      if (input.topology === 'sfu') {
+        await this.dropRelayCredentials([sender]);
+        return;
+      }
+      if (await this.advanceTopology(call, { type: 'ready', userId: actor.userId, active: userIdsOf(participants), now: this.now() })) {
+        await this.broadcastState(call.id);
+      }
+    });
+  }
+
+  async iceServers(actor: CallActor, callId: string): Promise<GroupCallIceServersPayload> {
+    this.requireEnabled();
+    await this.queue.run(callId, async () => {
+      await this.requireDirectPair(actor, callId);
+      if (!this.limiter.tryIceServers(callId, actor.userId, actor.socketId)) {
+        throw AppError.of('call.rateLimited');
+      }
+    });
+    const snapshot = await this.budget.snapshot();
+    const expiresAt = new Date(this.now() + TURN_TTL_SECONDS * 1000).toISOString();
+    const result = (iceServers: GroupCallIceServersPayload['iceServers']): GroupCallIceServersPayload => ({
+      callId,
+      iceServers,
+      expiresAt,
+      degrade: degradeFor(snapshot.level),
+    });
+    const provider = this.turnProvider;
+    if (!provider || !snapshot.relayAvailable || (await this.callService.userRelayExhausted(actor.userId))) {
+      return result(STUN_ONLY_SERVERS);
+    }
+    const credential = await issueCommittedCredential(provider, this.budget, actor.userId, TURN_TTL_SECONDS);
+    if (!credential) {
+      return result(STUN_ONLY_SERVERS);
+    }
+    await this.storeCredential(actor, callId, provider, credential);
+    return result(credential.iceServers);
   }
 
   async sync(actor: CallActor, input: { device?: string } = {}): Promise<void> {
@@ -255,6 +364,7 @@ export class GroupCallService {
     for (const invite of await this.repository.expireInvites(this.nowIso())) {
       this.endRing(invite.callId, invite.inviteeId, 'missed');
     }
+    await this.sweepCredentials();
   }
 
   startMaintenance(): () => void {
@@ -281,9 +391,10 @@ export class GroupCallService {
       await this.endCall(callId, 'server-restart');
       return;
     }
-    const room = call.origin === 'room' && call.roomId ? await this.roomService.getRoomById(call.roomId) : null;
-    for (const participant of await this.repository.activeParticipants(callId)) {
-      if (call.origin === 'room' && (!room || !this.roomService.isParticipant(room, participant.userId))) {
+    const joined = await this.repository.activeParticipants(callId);
+    const members = await this.membersOf(call, joined);
+    for (const participant of joined) {
+      if (!members.includes(participant)) {
         await this.removeParticipant(call, participant, 'removed');
         continue;
       }
@@ -306,6 +417,19 @@ export class GroupCallService {
     }
     if (await this.advanceTopology(current, { type: 'tick', active: userIdsOf(participants), now: nowMs })) {
       await this.broadcastState(callId);
+    }
+    await this.enforceRelayLimits(callId, nowMs);
+  }
+
+  private async enforceRelayLimits(callId: string, nowMs: number): Promise<void> {
+    const since = this.sfuSince.get(callId);
+    const switched = since !== undefined && nowMs - since >= MIGRATION_TIMEOUT_MS;
+    if (!switched && !(await this.budget.snapshot()).exhausted) {
+      return;
+    }
+    const revoked = await this.dropRelayCredentials(await this.repository.activeParticipants(callId));
+    if (switched && revoked) {
+      this.sfuSince.delete(callId);
     }
   }
 
@@ -415,11 +539,13 @@ export class GroupCallService {
     const nowMs = this.now();
     this.bind(participant.id, actor.socketId, nowMs);
     this.mediaStates.delete(participant.id);
+    this.signalQueue.delete(call.id);
     await this.repository.bumpEpoch(call.id);
     if (previous !== undefined && previous !== actor.socketId) {
       this.io.to(previous).emit('group-call:transferred', { callId: call.id });
     }
     await this.closeParticipantMedia(participant, true);
+    await this.dropRelayCredentials([participant]);
     await this.advanceTopology(call, { type: 'participants', active: userIdsOf(participants), now: nowMs });
     await this.broadcastState(call.id);
   }
@@ -430,9 +556,10 @@ export class GroupCallService {
       return;
     }
     this.forgetParticipant(left.id);
+    this.signalQueue.delete(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
     await this.closeParticipantMedia(left, false);
-    await this.revokeTurn(left);
+    await this.dropRelayCredentials([left]);
     const remaining = await this.repository.activeParticipants(call.id);
     if (remaining.length === 0) {
       await this.endCall(call.id, 'completed');
@@ -456,14 +583,14 @@ export class GroupCallService {
     }
     this.topologies.delete(callId);
     this.aloneSince.delete(callId);
+    this.signalQueue.delete(callId);
+    this.sfuSince.delete(callId);
     for (const participant of participants) {
       this.forgetParticipant(participant.id);
     }
     this.limiter.forgetCall(callId);
     await this.closeCallMedia(callId);
-    for (const participant of participants) {
-      await this.revokeTurn(participant);
-    }
+    await this.dropRelayCredentials(participants);
     const payload = { callId, reason, endedAt: ended.endedAt ?? nowIso };
     for (const participant of participants) {
       emitToUser(this.io, participant.userId).emit('group-call:ended', payload);
@@ -481,6 +608,7 @@ export class GroupCallService {
     const moved = step.state.topology !== current.topology;
     if (moved) {
       await this.repository.setTopology(call.id, step.state.topology);
+      await this.followTopology(call.id, step.state.topology, event.now);
     }
     if (step.closeSfu) {
       await this.closeCallMedia(call.id);
@@ -489,6 +617,17 @@ export class GroupCallService {
       }
     }
     return moved;
+  }
+
+  private async followTopology(callId: string, topology: GroupTopology, nowMs: number): Promise<void> {
+    if (topology === 'sfu') {
+      this.signalQueue.delete(callId);
+      this.sfuSince.set(callId, nowMs);
+      return;
+    }
+    if (this.sfuSince.delete(callId)) {
+      await this.dropRelayCredentials(await this.repository.activeParticipants(callId));
+    }
   }
 
   private topologyOf(call: GroupCallRecord): TopologyState | null {
@@ -568,12 +707,74 @@ export class GroupCallService {
     return participants.find((participant) => participant.userId === userId) ?? null;
   }
 
+  private async membersOf(call: GroupCallRecord, participants: GroupParticipantRecord[]): Promise<GroupParticipantRecord[]> {
+    if (call.origin !== 'room') {
+      return participants;
+    }
+    const room = call.roomId ? await this.roomService.getRoomById(call.roomId) : null;
+    return participants.filter((participant) => room !== null && this.roomService.isParticipant(room, participant.userId));
+  }
+
+  private async requireRelayContext(actor: CallActor, callId: string): Promise<RelayContext> {
+    const call = await this.requireActiveCall(callId);
+    const participants = await this.repository.activeParticipants(callId);
+    const members = await this.membersOf(call, participants);
+    const sender = members.find((participant) => participant.userId === actor.userId);
+    if (!sender || this.bindings.get(sender.id) !== actor.socketId) {
+      throw AppError.of('groupCall.notParticipant');
+    }
+    return { call, sender, participants, peers: members.filter((participant) => participant !== sender) };
+  }
+
+  private async requireTopology(call: GroupCallRecord, allowed: GroupTopology[]): Promise<void> {
+    if (!allowed.includes((await this.loadTopology(call)).topology)) {
+      throw AppError.of('groupCall.invalidState');
+    }
+  }
+
+  private async requireDirectPair(actor: CallActor, callId: string): Promise<RelayContext> {
+    const context = await this.requireRelayContext(actor, callId);
+    await this.requireTopology(context.call, DIRECT_ROUTES);
+    if (context.peers.length !== 1) {
+      throw AppError.of('groupCall.invalidState');
+    }
+    return context;
+  }
+
+  private async storeCredential(actor: CallActor, callId: string, provider: TurnProvider, credential: TurnCredential): Promise<void> {
+    try {
+      await this.queue.run(callId, async () => {
+        const { sender } = await this.requireDirectPair(actor, callId);
+        const previous = splitUsernames(sender.turnUsername);
+        const stillPending = previous.length > 0 ? await revokeUsernames(provider, previous) : [];
+        if (!(await this.repository.recordTurnIssued(sender.id, [credential.username, ...stillPending].join(','), this.nowIso()))) {
+          throw AppError.of('groupCall.notParticipant');
+        }
+        this.budget.invalidate();
+      });
+    } catch (err) {
+      if ((await revokeUsernames(provider, [credential.username])).length > 0) {
+        logger.error({ callId }, 'Failed to revoke an unused TURN credential of a group call');
+      }
+      this.budget.invalidate();
+      throw err;
+    }
+  }
+
   private resume(participant: GroupParticipantRecord, actor: CallActor, device: string): boolean {
     if (participant.deviceToken !== device || participant.authSessionId !== this.sessionIdOf(actor) || this.isConnected(this.bindings.get(participant.id))) {
       return false;
     }
     this.bind(participant.id, actor.socketId, this.now());
+    for (const queued of this.signalQueue.take(participant.callId, participant.id, this.now())) {
+      this.io.to(actor.socketId).emit('group-call:signal', queued);
+    }
     return true;
+  }
+
+  private reachableSocket(participant: GroupParticipantRecord): string | null {
+    const bound = this.bindings.get(participant.id);
+    return bound !== undefined && isUserSocket(this.io, bound, participant.userId) ? bound : null;
   }
 
   private mayActFor(participant: GroupParticipantRecord, socketId: string): boolean {
@@ -630,16 +831,35 @@ export class GroupCallService {
     }
   }
 
-  private async revokeTurn(participant: GroupParticipantRecord): Promise<void> {
+  private async dropRelayCredentials(participants: GroupParticipantRecord[]): Promise<boolean> {
     const provider = this.turnProvider;
-    if (!provider || !participant.turnUsername || participant.turnRevokedAt) {
-      return;
+    if (!provider) {
+      return true;
     }
-    for (const username of participant.turnUsername.split(',').filter((name) => name.length > 0)) {
-      try {
-        await provider.revoke(username);
-      } catch (err) {
-        logger.error({ err, callId: participant.callId }, 'Failed to revoke the TURN credential of a group call participant');
+    let revoked = true;
+    for (const participant of participants) {
+      const stored = participant.turnUsername;
+      if (stored === null) {
+        continue;
+      }
+      const failed = await revokeUsernames(provider, splitUsernames(stored));
+      if (failed.length > 0) {
+        revoked = false;
+        logger.error({ callId: participant.callId }, 'Failed to revoke the TURN credential of a group call participant');
+      }
+      await this.repository.closeRelayWindow(participant.id, this.nowIso(), stored, failed.length > 0 ? failed.join(',') : null);
+      this.budget.invalidate();
+    }
+    return revoked;
+  }
+
+  private async sweepCredentials(): Promise<void> {
+    for (const participant of await this.repository.findDepartedWithCredentials(REVOKE_SWEEP_BATCH)) {
+      const expired = participant.leftAt !== null && this.now() - Date.parse(participant.leftAt) > TURN_TTL_SECONDS * 1000;
+      if (participant.turnUsername !== null && (expired || !this.turnProvider)) {
+        await this.repository.closeRelayWindow(participant.id, this.nowIso(), participant.turnUsername, null);
+      } else {
+        await this.dropRelayCredentials([participant]);
       }
     }
   }
@@ -680,6 +900,14 @@ export class GroupCallService {
   private nowIso(): string {
     return new Date(this.now()).toISOString();
   }
+}
+
+function requireRecipient(peers: GroupParticipantRecord[], userId: string): GroupParticipantRecord {
+  const recipient = peers.find((participant) => participant.userId === userId);
+  if (!recipient) {
+    throw AppError.of('groupCall.notParticipant');
+  }
+  return recipient;
 }
 
 function userIdsOf(participants: GroupParticipantRecord[]): string[] {

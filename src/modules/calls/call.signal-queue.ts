@@ -1,7 +1,6 @@
-import type { CallRole } from './call.types.js';
-
 export const SIGNAL_QUEUE_TTL_MS = 15_000;
 export const SIGNAL_QUEUE_LIMIT = 64;
+export const SIGNAL_STALE_MS = 15_000;
 
 export interface QueuedSignalPayload {
   callId: string;
@@ -9,8 +8,14 @@ export interface QueuedSignalPayload {
   envelope: string;
 }
 
+export interface SignalDelivery {
+  socketId: string | null;
+  lastBeatAt: number;
+  now: number;
+}
+
 interface QueuedSignal {
-  role: CallRole;
+  recipient: string;
   at: number;
   payload: QueuedSignalPayload;
 }
@@ -18,29 +23,39 @@ interface QueuedSignal {
 export class SignalQueue {
   private readonly queues = new Map<string, QueuedSignal[]>();
 
-  enqueue(callId: string, role: CallRole, payload: QueuedSignalPayload, now: number): void {
+  deliver(recipient: string, payload: QueuedSignalPayload, { socketId, lastBeatAt, now }: SignalDelivery, send: (socketId: string) => void): void {
+    if (socketId !== null) {
+      send(socketId);
+      if (now - lastBeatAt < SIGNAL_STALE_MS) {
+        return;
+      }
+    }
+    this.enqueue(payload.callId, recipient, payload, now);
+  }
+
+  enqueue(callId: string, recipient: string, payload: QueuedSignalPayload, now: number): void {
     const fresh = (this.queues.get(callId) ?? []).filter((entry) => now - entry.at < SIGNAL_QUEUE_TTL_MS);
     if (fresh.length < SIGNAL_QUEUE_LIMIT) {
-      fresh.push({ role, at: now, payload });
+      fresh.push({ recipient, at: now, payload });
     }
     this.queues.set(callId, fresh);
   }
 
-  take(callId: string, role: CallRole, now: number): QueuedSignalPayload[] {
+  take(callId: string, recipient: string, now: number): QueuedSignalPayload[] {
     const queue = this.queues.get(callId);
     if (!queue) {
       return [];
     }
     const isFresh = (entry: QueuedSignal) => now - entry.at < SIGNAL_QUEUE_TTL_MS;
-    const taken = queue.filter((entry) => entry.role === role && isFresh(entry)).map((entry) => entry.payload);
-    this.store(callId, queue.filter((entry) => entry.role !== role && isFresh(entry)));
+    const taken = queue.filter((entry) => entry.recipient === recipient && isFresh(entry)).map((entry) => entry.payload);
+    this.store(callId, queue.filter((entry) => entry.recipient !== recipient && isFresh(entry)));
     return taken;
   }
 
-  drop(callId: string, role: CallRole): void {
+  drop(callId: string, recipient: string): void {
     const queue = this.queues.get(callId);
     if (queue) {
-      this.store(callId, queue.filter((entry) => entry.role !== role));
+      this.store(callId, queue.filter((entry) => entry.recipient !== recipient));
     }
   }
 

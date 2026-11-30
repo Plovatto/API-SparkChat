@@ -4,8 +4,8 @@ import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
 import { CallBudget, CallRateLimiter, CallService, type GroupCallBridge } from '@/modules/calls/index.js';
-import type { TurnCredential, TurnProvider } from '@/modules/calls/turn-credentials.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
+import { fakeTurn, type FakeTurn } from './support/fake-turn.js';
 import { collectEvents, settle, startSocketHarness, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
@@ -33,50 +33,6 @@ afterEach(async () => {
 
 function newCallId(): string {
   return randomBytes(16).toString('base64url');
-}
-
-interface FakeTurn extends TurnProvider {
-  failGenerate: boolean;
-  failRevoke: boolean;
-  holdNextRevoke: Promise<void> | null;
-  generated: number;
-  revoked: string[];
-  generateSpy: ReturnType<typeof vi.fn<(ttlSeconds: number) => void>>;
-}
-
-function fakeTurn(): FakeTurn {
-  const turn: FakeTurn = {
-    failGenerate: false,
-    failRevoke: false,
-    holdNextRevoke: null,
-    generated: 0,
-    revoked: [],
-    generateSpy: vi.fn<(ttlSeconds: number) => void>(),
-    generate(ttlSeconds: number): Promise<TurnCredential> {
-      turn.generateSpy(ttlSeconds);
-      if (turn.failGenerate) {
-        return Promise.reject(new Error('cloudflare down'));
-      }
-      turn.generated += 1;
-      const username = `turn-user-${turn.generated}`;
-      return Promise.resolve({
-        username,
-        iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }, { urls: ['turn:turn.cloudflare.com:3478'], username, credential: `secret-${turn.generated}` }],
-      });
-    },
-    async revoke(username: string): Promise<void> {
-      const hold = turn.holdNextRevoke;
-      turn.holdNextRevoke = null;
-      if (hold) {
-        await hold;
-      }
-      if (turn.failRevoke) {
-        throw new Error('cloudflare down');
-      }
-      turn.revoked.push(username);
-    },
-  };
-  return turn;
 }
 
 async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge } = {}) {

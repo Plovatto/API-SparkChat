@@ -1,4 +1,4 @@
-import type { CallKind, CallMediaState } from '../calls/index.js';
+import type { CallKind, CallMediaState, IceServer } from '../calls/index.js';
 import type { GroupCallEndReason, GroupCallOrigin, GroupDegrade, GroupTopology, ParticipantLeaveReason } from './group-call.types.js';
 
 export interface GroupCallParticipantView {
@@ -33,6 +33,20 @@ export interface GroupCallIncomingPayload {
 
 export type GroupCallLeftReason = Exclude<ParticipantLeaveReason, 'call-ended'>;
 
+export type GroupCallReadyTopology = Exclude<GroupTopology, 'to-direct'>;
+
+export interface GroupCallKeyEnvelope {
+  to: string;
+  envelope: string;
+}
+
+export interface GroupCallIceServersPayload {
+  callId: string;
+  iceServers: IceServer[];
+  expiresAt: string;
+  degrade: GroupDegrade;
+}
+
 export interface GroupCallClientToServerEvents {
   'group-call:start': (payload: { callId: string; roomId: string; kind: CallKind; device: string }) => void;
   'group-call:join': (payload: { callId: string; device: string }) => void;
@@ -40,6 +54,10 @@ export interface GroupCallClientToServerEvents {
   'group-call:leave': (payload: { callId: string }) => void;
   'group-call:heartbeat': (payload: { callId: string; device: string; relayed?: boolean; media?: CallMediaState }) => void;
   'group-call:sync': (payload?: { device?: string }) => void;
+  'group-call:signal': (payload: { callId: string; to: string; envelope: string }) => void;
+  'group-call:keys': (payload: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }) => void;
+  'group-call:topology-ready': (payload: { callId: string; topology: GroupCallReadyTopology }) => void;
+  'group-call:ice-servers': (payload: { callId: string }) => void;
 }
 
 export interface GroupCallServerToClientEvents {
@@ -49,4 +67,7 @@ export interface GroupCallServerToClientEvents {
   'group-call:left': (payload: { callId: string; reason: GroupCallLeftReason }) => void;
   'group-call:transferred': (payload: { callId: string }) => void;
   'group-call:ring-ended': (payload: { callId: string }) => void;
+  'group-call:signal': (payload: { callId: string; from: string; envelope: string }) => void;
+  'group-call:keys': (payload: { callId: string; epoch: number; from: string; envelope: string }) => void;
+  'group-call:ice-servers-result': (payload: GroupCallIceServersPayload) => void;
 }

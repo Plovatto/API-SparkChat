@@ -17,6 +17,7 @@ const keyExchange: EventBudget = { capacity: 300, refillPerSecond: 30 };
 const roomAction: EventBudget = { capacity: 20, refillPerSecond: 2 };
 const accountAction: EventBudget = { capacity: 20, refillPerSecond: 1 };
 const profileKeyAction: EventBudget = { capacity: 20, refillPerSecond: 1 };
+const callSignaling: EventBudget = { capacity: 200, refillPerSecond: 60 };
 
 export const DEFAULT_SOCKET_EVENT_BUDGETS: SocketEventBudgets = {
   events: {
@@ -25,7 +26,7 @@ export const DEFAULT_SOCKET_EVENT_BUDGETS: SocketEventBudgets = {
     'call:decline': roomAction,
     'call:silence': roomAction,
     'call:hangup': roomAction,
-    'call:signal': { capacity: 200, refillPerSecond: 60 },
+    'call:signal': callSignaling,
     'call:heartbeat': { capacity: 20, refillPerSecond: 1 },
     'call:sync': roomAction,
     'call:ice-servers': roomAction,
@@ -37,6 +38,10 @@ export const DEFAULT_SOCKET_EVENT_BUDGETS: SocketEventBudgets = {
     'group-call:leave': roomAction,
     'group-call:heartbeat': { capacity: 20, refillPerSecond: 1 },
     'group-call:sync': roomAction,
+    'group-call:signal': callSignaling,
+    'group-call:keys': { capacity: 40, refillPerSecond: 4 },
+    'group-call:topology-ready': roomAction,
+    'group-call:ice-servers': roomAction,
     'push:config': accountAction,
     'push:subscribe': accountAction,
     'push:unsubscribe': accountAction,

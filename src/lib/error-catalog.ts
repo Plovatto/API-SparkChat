@@ -133,6 +133,7 @@ export const ERROR_CATALOG = {
   'groupCall.roomBusy': ({ callId }: { callId: string }) => `Já existe uma chamada neste grupo (${callId}).`,
   'groupCall.roomTooLarge': () => 'Chamadas em grupo são permitidas só em grupos de até 8 pessoas.',
   'groupCall.notParticipant': () => 'Você não está nesta chamada em grupo.',
+  'groupCall.staleEpoch': () => 'As chaves da chamada em grupo estão desatualizadas. Tente novamente.',
   'push.disabled': () => 'As notificações com o app fechado estão desativadas neste servidor.',
   'push.invalidSubscription': () => 'Inscrição de notificações inválida ou de um serviço de push não suportado.',
   'push.rateLimited': () => 'Muitas alterações nas notificações em pouco tempo. Aguarde um instante.',

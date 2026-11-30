@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
+import { elapsedMsSql } from '../../database/elapsed-ms.js';
 import { callUsage, calls } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import { BITRATE_CEILING_BYTES_PER_SECOND, relaySecondsOf } from './call-budget.js';
@@ -114,7 +115,7 @@ export class CallRepository {
     const since = role === 'caller' ? calls.callerRelaySince : calls.calleeRelaySince;
     const username = role === 'caller' ? calls.turnUsername : calls.calleeTurnUsername;
     const ms = role === 'caller' ? calls.callerRelayMs : calls.calleeRelayMs;
-    const closed = sql`${ms} + MAX(0, CAST(ROUND((julianday(${nowIso}) - julianday(${since})) * 86400000) AS INTEGER))`;
+    const closed = sql`${ms} + ${elapsedMsSql(since, nowIso)}`;
     const values =
       remaining === null
         ? role === 'caller'

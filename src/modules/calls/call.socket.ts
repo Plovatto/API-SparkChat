@@ -17,7 +17,7 @@ const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ desc
 export const kindSchema = z.enum(['voice', 'video']);
 const degradeSchema = z.enum(['none', 'video-360', 'audio-only-relay']);
 const endReasonSchema = z.enum(['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed', 'connection-lost']);
-const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
+export const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
 
 export const deviceSchema = z
   .string()
@@ -31,7 +31,8 @@ export const mediaStateSchema = z
   .openapi({ description: 'Estado do microfone e da câmera deste aparelho. O servidor só repassa aos outros aparelhos da mesma conta, para que uma troca de aparelho mantenha o mesmo estado' });
 const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional() });
 const hangupPayloadSchema = z.object({ callId: callIdSchema, force: z.boolean().optional() });
-const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
+export const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
+export const relayedSignalSchema = z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema });
 const syncPayloadSchema = z
   .object({
     callId: callIdSchema.nullable().optional().openapi({ description: 'Chamada em que este aparelho está agora (null se nenhuma). Só um aparelho que informa esta chamada assume o vínculo dela no sync; sem o campo, vale o comportamento antigo' }),
@@ -90,7 +91,7 @@ registerServerEvents(
     'call:accepted': z.object({ callId: callIdSchema, envelope: envelopeSchema, deviceId: z.string() }),
     'call:answered-elsewhere': callIdPayloadSchema,
     'call:declined-elsewhere': callIdPayloadSchema,
-    'call:signal': z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema }),
+    'call:signal': relayedSignalSchema,
     'call:ended': z.object({ callId: callIdSchema, reason: endReasonSchema, endedAt: z.string() }),
     'call:state': z
       .object({

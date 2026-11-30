@@ -1,6 +1,7 @@
 import { and, asc, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql, type Column, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
+import { elapsedMsSql } from '../../database/elapsed-ms.js';
 import { groupCallInvites, groupCallParticipants, groupCalls, groupCallSfuSessions, groupCallTracks } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import { isUniqueViolation } from '../../database/unique-violation.js';
@@ -249,6 +250,38 @@ export class GroupCallRepository implements SfuUsageSource {
       .where(liveParticipant(participantId))
       .returning({ id: groupCallParticipants.id });
     return rows.length > 0;
+  }
+
+  async recordTurnIssued(participantId: string, stored: string, nowIso: string): Promise<boolean> {
+    const rows = await this.db
+      .update(groupCallParticipants)
+      .set({ turnUsername: stored, turnRevokedAt: null, relaySince: sql`COALESCE(${groupCallParticipants.relaySince}, ${nowIso})` })
+      .where(liveParticipant(participantId))
+      .returning({ id: groupCallParticipants.id });
+    return rows.length > 0;
+  }
+
+  async closeRelayWindow(participantId: string, nowIso: string, expected: string, remaining: string | null): Promise<void> {
+    const { relayMs, relaySince, leftAt } = groupCallParticipants;
+    const openMs = elapsedMsSql(relaySince, sql`COALESCE(${leftAt}, ${nowIso})`);
+    await this.db
+      .update(groupCallParticipants)
+      .set(
+        remaining === null
+          ? { turnUsername: null, turnRevokedAt: nowIso, relayMs: sql`${relayMs} + COALESCE(${openMs}, 0)`, relaySince: null }
+          : { turnUsername: remaining },
+      )
+      .where(and(eq(groupCallParticipants.id, participantId), eq(groupCallParticipants.turnUsername, expected)));
+  }
+
+  async findDepartedWithCredentials(limit: number): Promise<GroupParticipantRecord[]> {
+    const rows = await this.db
+      .select()
+      .from(groupCallParticipants)
+      .where(and(isNotNull(groupCallParticipants.leftAt), isNotNull(groupCallParticipants.turnUsername)))
+      .orderBy(asc(groupCallParticipants.leftAt))
+      .limit(limit);
+    return rows.map(toParticipantRecord);
   }
 
   async end(callId: string, reason: GroupCallEndReason, nowIso: string, nowMs: number): Promise<GroupCallRecord | null> {

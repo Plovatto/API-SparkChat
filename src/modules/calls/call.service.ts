@@ -1,7 +1,7 @@
 import { logger } from '../../config/logger.js';
 import { AppError } from '../../lib/app-error.js';
 import type { AppServer } from '../../sockets/events.js';
-import { emitToUser, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
+import { emitToUser, isUserSocket, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
 import { INITIAL_MESSAGES_LIMIT, systemEvent, type MessageService } from '../messages/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
 import { ASSISTANT_USER_ID } from '../users/index.js';
@@ -31,11 +31,17 @@ import {
   type IceServer,
 } from './call.types.js';
 import { SignalQueue } from './call.signal-queue.js';
-import { STUN_ONLY_SERVERS, type TurnCredential, type TurnProvider } from './turn-credentials.js';
+import {
+  issueCommittedCredential,
+  revokeUsernames,
+  splitUsernames,
+  STUN_ONLY_SERVERS,
+  type TurnCredential,
+  type TurnProvider,
+} from './turn-credentials.js';
 
 const SWEEP_INTERVAL_MS = 2000;
 const REVOKE_SWEEP_BATCH = 50;
-const SIGNAL_STALE_MS = 15_000;
 const ABANDONED_CALL_MS = 20_000;
 
 export interface CallActor {
@@ -483,7 +489,7 @@ export class CallService {
     const movingRole = peerRoleOf(role);
     this.expirePendingTransfers();
     const pending = this.pendingTransfers.get(call.id);
-    if (!pending || pending.role !== movingRole || !this.socketBelongsTo(pending.socketId, roleUserId(call, movingRole))) {
+    if (!pending || pending.role !== movingRole || !isUserSocket(this.io, pending.socketId, roleUserId(call, movingRole))) {
       this.clearPendingTransfer(call.id);
       throw AppError.of('call.invalidState');
     }
@@ -498,7 +504,7 @@ export class CallService {
     this.io.to(pending.socketId).emit('call:transfer-accepted', { callId: call.id, envelope: input.envelope });
     const oldUsernames = splitUsernames(movingRole === 'caller' ? call.turnUsername : call.calleeTurnUsername);
     if (this.turnProvider && oldUsernames.length > 0) {
-      void this.revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
+      void revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
     }
   }
 
@@ -533,14 +539,10 @@ export class CallService {
     const peerRole = peerRoleOf(role);
     const payload = { callId: call.id, from: actor.userId, envelope: input.envelope };
     const peerSocket = this.boundSocket(call, peerRole);
-    if (peerSocket !== undefined && this.socketBelongsTo(peerSocket, roleUserId(call, peerRole))) {
-      this.io.to(peerSocket).emit('call:signal', payload);
-      if (this.now() - this.lastBeatOf(call, peerRole) >= SIGNAL_STALE_MS) {
-        this.signalQueue.enqueue(call.id, peerRole, payload, this.now());
-      }
-      return;
-    }
-    this.signalQueue.enqueue(call.id, peerRole, payload, this.now());
+    const reachable = peerSocket !== undefined && isUserSocket(this.io, peerSocket, roleUserId(call, peerRole)) ? peerSocket : null;
+    this.signalQueue.deliver(peerRole, payload, { socketId: reachable, lastBeatAt: this.lastBeatOf(call, peerRole), now: this.now() }, (socketId) => {
+      this.io.to(socketId).emit('call:signal', payload);
+    });
   }
 
   async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState): Promise<void> {
@@ -869,26 +871,13 @@ export class CallService {
   }
 
   private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole): Promise<TurnCredential | null> {
-    let commitmentId: string | null = null;
-    let credential;
-    try {
-      commitmentId = await this.budget.commitRelay(roleUserId(call, role));
-      if (!commitmentId) {
-        return null;
-      }
-      credential = await provider.generate(TURN_TTL_SECONDS);
-    } catch (err) {
-      logger.warn({ err: describeError(err), callId: call.id }, 'TURN credential issuance failed');
-      if (commitmentId) {
-        await this.budget.releaseRelay(commitmentId).catch((releaseError: unknown) => {
-          logger.warn({ err: describeError(releaseError), callId: call.id }, 'TURN commitment release failed');
-        });
-      }
+    const credential = await issueCommittedCredential(provider, this.budget, roleUserId(call, role), TURN_TTL_SECONDS);
+    if (!credential) {
       return null;
     }
 
     const previous = splitUsernames(role === 'caller' ? call.turnUsername : call.calleeTurnUsername);
-    const stillPending = previous.length > 0 ? await this.revokeUsernames(provider, previous) : [];
+    const stillPending = previous.length > 0 ? await revokeUsernames(provider, previous) : [];
     const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...stillPending].join(','), this.nowIso());
     this.budget.invalidate();
     if (!recorded) {
@@ -916,17 +905,12 @@ export class CallService {
     if (!provider || stored === null || usernames.length === 0 || since === null) {
       return;
     }
-    const failed = await this.revokeUsernames(provider, usernames);
+    const failed = await revokeUsernames(provider, usernames);
     await this.repository.closeRelayWindow(call.id, role, this.nowIso(), stored, failed.length > 0 ? failed.join(',') : null);
     this.budget.invalidate();
   }
 
-  private async revokeUsernames(provider: TurnProvider, usernames: string[]): Promise<string[]> {
-    const results = await Promise.allSettled(usernames.map((username) => provider.revoke(username)));
-    return usernames.filter((_, index) => results[index]?.status === 'rejected');
-  }
-
-  private async userRelayExhausted(userId: string): Promise<boolean> {
+  async userRelayExhausted(userId: string): Promise<boolean> {
     const { monthStartIso, dayStartIso, nowIso } = userLimitWindows(this.now());
     const [monthSeconds, daySeconds] = await Promise.all([
       this.relaySecondsBetween(userId, monthStartIso, nowIso),
@@ -947,11 +931,6 @@ export class CallService {
     if (this.boundSocket(call, role) !== socketId) {
       throw AppError.of('call.notAllowed');
     }
-  }
-
-  private socketBelongsTo(socketId: string, userId: string): boolean {
-    const socket = this.io.sockets.sockets.get(socketId);
-    return socket !== undefined && socket.data.userId === userId;
   }
 
   private bothParticipantsConnected(call: CallRecord): boolean {
@@ -1005,7 +984,7 @@ export class CallService {
       return;
     }
     const provider = this.turnProvider;
-    if (!provider || (await this.revokeUsernames(provider, usernames)).length === 0) {
+    if (!provider || (await revokeUsernames(provider, usernames)).length === 0) {
       await this.repository.markRevoked(call.id, this.nowIso());
     }
   }
@@ -1063,12 +1042,4 @@ function assertEnvelopeSize(envelope: string): void {
   if (envelope.length > MAX_ENVELOPE_LENGTH) {
     throw AppError.of('call.signalTooLarge');
   }
-}
-
-function splitUsernames(stored: string | null): string[] {
-  return stored ? stored.split(',').filter((name) => name.length > 0) : [];
-}
-
-function describeError(err: unknown): string {
-  return err instanceof Error ? err.message : 'unknown';
 }
