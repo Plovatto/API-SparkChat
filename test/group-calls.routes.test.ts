@@ -169,6 +169,7 @@ describe('group call sfu routes', () => {
     ['validation.invalidPayload', 400],
     ['groupCall.disabled', 503],
     ['groupCall.sfuFailed', 502],
+    ['rateLimit.api', 429],
   ] as [ErrorCode, number][])('maps %s to %i', async (code, status) => {
     const { post, media } = await setupWithStub();
     media.openSession.mockRejectedValueOnce(AppError.of(code as 'groupCall.notFound'));

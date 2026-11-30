@@ -24,7 +24,7 @@ export const sfuSessionRequestSchema = z
     restart: z
       .literal(true)
       .optional()
-      .openapi({ description: 'Fecha a sessão atual (e as faixas dela) e abre outra; use depois de uma falha da conexão WebRTC ou ao recarregar a aba' }),
+      .openapi({ description: 'Fecha a sessão atual (e as faixas dela) e abre outra; use depois de uma falha da conexão WebRTC ou ao recarregar a aba. Um novo restart antes de 3 s responde 429 (rateLimit.api)' }),
   })
   .strict()
   .openapi('SfuSessionRequest');
@@ -86,6 +86,7 @@ const STATUS_BY_CODE: Partial<Record<ErrorCode, number>> = {
   'groupCall.leaseUnavailable': 409,
   'groupCall.screenBusy': 409,
   'groupCall.sfuFailed': 502,
+  'rateLimit.api': 429,
   'groupCall.disabled': 503,
 };
 

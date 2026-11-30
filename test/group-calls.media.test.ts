@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { leaseOf } from '@/modules/group-calls/group-call.repository.js';
+import { SFU_RESTART_COOLDOWN_MS } from '@/modules/group-calls/group-call.types.js';
 import { coverageFor, nextLeaseWindow, SFU_LEASE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { SFU_ANSWER, SFU_OFFER } from './support/fake-sfu.js';
 import { ANSWER, CALL, GB, OTHER_CALL, setup, withPublishers } from './support/group-call-media-fixture.js';
@@ -531,6 +532,24 @@ describe('group call media review fixes', () => {
       tracks: [{ mid: '100' }, { mid: '101' }],
     });
     expect(s.sfu.lastRemoteTracks()).toHaveLength(2);
+  });
+
+  it('makes a participant wait a moment between two restarts of an open session', async () => {
+    const s = await setup();
+    const first = (await s.media.openSession(s.actor('alice'))).sessionId;
+    const second = (await s.media.openSession(s.actor('alice'), { restart: true })).sessionId;
+    expect(second).not.toBe(first);
+
+    s.clock.now += SFU_RESTART_COOLDOWN_MS - 1;
+    await expect(s.media.openSession(s.actor('alice'), { restart: true })).rejects.toMatchObject({ code: 'rateLimit.api' });
+    expect((await s.media.openSession(s.actor('alice'))).sessionId).toBe(second);
+    const bob = (await s.media.openSession(s.actor('bob'))).sessionId;
+    expect((await s.media.openSession(s.actor('bob'), { restart: true })).sessionId).not.toBe(bob);
+
+    s.clock.now += 1;
+    const third = (await s.media.openSession(s.actor('alice'), { restart: true })).sessionId;
+    expect(third).not.toBe(second);
+    expect((await s.sessionRow(second))?.closedAt).toBe(s.clock.now);
   });
 
   it('restarts without an old session and needs a lease to restart', async () => {

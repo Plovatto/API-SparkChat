@@ -9,6 +9,7 @@ import {
   CAMERA_RIDS,
   MAX_LAYER_UPDATES_PER_REQUEST,
   MAX_PULLS_PER_REQUEST,
+  SFU_RESTART_COOLDOWN_MS,
   SFU_TOPOLOGIES,
   type CallSerializer,
   type CountedPull,
@@ -130,6 +131,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   private readonly suspects = new Map<string, { participantId: string; since: number }>();
   private readonly backoff = new Map<string, { failures: number; nextAt: number }>();
   private readonly overrunCovered = new Map<string, LeaseCoverage>();
+  private readonly restartedAt = new Map<string, number>();
   private maintaining = false;
   private readonly now: () => number;
 
@@ -148,6 +150,9 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       const open = await this.repository.openSessionFor(participant.id);
       if (open && !input.restart) {
         return { sessionId: open.id };
+      }
+      if (open) {
+        this.takeRestartSlot(participant.id);
       }
       await this.requireBelowHardStop();
       if (open) {
@@ -415,6 +420,19 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       }
       return task(context);
     });
+  }
+
+  private takeRestartSlot(participantId: string): void {
+    const nowMs = this.now();
+    for (const [id, at] of this.restartedAt) {
+      if (nowMs - at >= SFU_RESTART_COOLDOWN_MS) {
+        this.restartedAt.delete(id);
+      }
+    }
+    if (this.restartedAt.has(participantId)) {
+      throw AppError.of('rateLimit.api');
+    }
+    this.restartedAt.set(participantId, nowMs);
   }
 
   private async requireSfuParticipant(actor: SfuActor, needsLease: boolean): Promise<SfuContext> {

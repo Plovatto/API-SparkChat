@@ -32,7 +32,7 @@ const sfuErrorResponses = {
   403: errorResponse('Quem chama não participa desta chamada com este aparelho e esta sessão, ou a ação não é permitida'),
   404: errorResponse('Faixa não encontrada nesta chamada'),
   409: errorResponse('Chamada fora do SFU, sem cobertura de mídia ou tela já compartilhada'),
-  429: errorResponse('Muitas requisições em pouco tempo'),
+  429: errorResponse('Muitas requisições em pouco tempo, ou um restart da sessão SFU menos de 3 s depois do anterior'),
   502: errorResponse('O servidor de mídia falhou'),
   503: errorResponse('Chamadas em grupo desativadas'),
 };

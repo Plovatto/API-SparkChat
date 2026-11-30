@@ -23,6 +23,7 @@ export const MAX_KEY_ENVELOPE_LENGTH = 2048;
 export const MAX_SDP_LENGTH = 64 * 1024;
 export const MAX_PULLS_PER_REQUEST = 16;
 export const MAX_LAYER_UPDATES_PER_REQUEST = 16;
+export const SFU_RESTART_COOLDOWN_MS = 3000;
 
 export type GroupCallOrigin = 'room' | 'private';
 
