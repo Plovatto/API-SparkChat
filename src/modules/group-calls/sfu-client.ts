@@ -61,6 +61,13 @@ const sessionStateResponseSchema = z.object({
   ),
 });
 
+export interface SfuRidUpdate {
+  mid: string;
+  sessionId: string;
+  trackName: string;
+  preferredRid: string;
+}
+
 export interface SfuProvider {
   newSession(): Promise<string>;
   addLocalTracks(sessionId: string, offer: SessionDescription, tracks: { mid: string; trackName: string }[]): Promise<SfuTracksResponse>;
@@ -69,7 +76,7 @@ export interface SfuProvider {
     tracks: { sessionId: string; trackName: string; preferredRid?: string }[],
   ): Promise<SfuTracksResponse>;
   renegotiate(sessionId: string, answer: SessionDescription): Promise<void>;
-  updateRids(sessionId: string, tracks: { mid: string; preferredRid: string }[]): Promise<SfuTrackResult[]>;
+  updateRids(sessionId: string, tracks: SfuRidUpdate[]): Promise<SfuTrackResult[]>;
   closeTracks(sessionId: string, mids: string[], offer?: SessionDescription): Promise<SfuTracksResponse>;
   getSession(sessionId: string): Promise<{ mid: string; status: 'active' | 'inactive' | 'initializing'; location: 'local' | 'remote' }[]>;
 }
@@ -86,6 +93,13 @@ function toSessionDescription({ type, sdp }: SessionDescription): SessionDescrip
 
 function simulcast(preferredRid: string) {
   return { simulcast: { preferredRid } };
+}
+
+function withinRequestLimit<T>(tracks: T[]): T[] {
+  if (tracks.length > SFU_MAX_TRACKS_PER_REQUEST) {
+    throw new Error('SFU request exceeds the tracks allowed in one request');
+  }
+  return tracks;
 }
 
 export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetch }: CloudflareSfuOptions): SfuProvider {
@@ -120,17 +134,17 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
       return (await request('POST', '/new', newSessionResponseSchema)).sessionId;
     },
 
-    addLocalTracks(sessionId, offer, tracks) {
+    async addLocalTracks(sessionId, offer, tracks) {
       const body = {
         sessionDescription: toSessionDescription(offer),
-        tracks: tracks.map(({ mid, trackName }) => ({ location: 'local', mid, trackName })),
+        tracks: withinRequestLimit(tracks).map(({ mid, trackName }) => ({ location: 'local', mid, trackName })),
       };
       return queue.run(sessionId, () => request('POST', `${sessionPath(sessionId)}/tracks/new`, tracksResponseSchema, body));
     },
 
-    addRemoteTracks(sessionId, tracks) {
+    async addRemoteTracks(sessionId, tracks) {
       const body = {
-        tracks: tracks.map(({ sessionId: publisher, trackName, preferredRid }) => ({
+        tracks: withinRequestLimit(tracks).map(({ sessionId: publisher, trackName, preferredRid }) => ({
           location: 'remote',
           sessionId: publisher,
           trackName,
@@ -147,7 +161,13 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
 
     async updateRids(sessionId, tracks) {
       const body = {
-        tracks: tracks.map(({ mid, preferredRid }) => ({ location: 'remote', mid, ...simulcast(preferredRid) })),
+        tracks: withinRequestLimit(tracks).map(({ mid, sessionId: publisher, trackName, preferredRid }) => ({
+          location: 'remote',
+          mid,
+          sessionId: publisher,
+          trackName,
+          ...simulcast(preferredRid),
+        })),
       };
       const response = await queue.run(sessionId, () =>
         request('PUT', `${sessionPath(sessionId)}/tracks/update`, tracksResponseSchema, body),
@@ -155,9 +175,10 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
       return response.tracks;
     },
 
-    async closeTracks(sessionId, mids, offer) {
-      if (offer && mids.length > SFU_MAX_TRACKS_PER_REQUEST) {
-        throw new Error('SFU close with an offer exceeds the tracks allowed in one request');
+    async closeTracks(sessionId, requested, offer) {
+      const mids = [...requested];
+      if (offer && (mids.length === 0 || mids.length > SFU_MAX_TRACKS_PER_REQUEST)) {
+        throw new Error('SFU close with an offer needs between 1 and the tracks allowed in one request');
       }
       return queue.run(sessionId, async () => {
         let merged: SfuTracksResponse = { requiresImmediateRenegotiation: false, tracks: [] };

@@ -81,6 +81,51 @@ export interface LeaseGrantResult {
   leases: Map<string, ParticipantLease>;
 }
 
+export type NewSfuSession = Pick<SfuSessionRecord, 'id' | 'callId' | 'participantId' | 'userId' | 'createdAt'>;
+
+export type NewSfuTrack = Pick<SfuTrackRecord, 'id' | 'sessionId' | 'callId' | 'direction' | 'kind' | 'mid' | 'trackName' | 'sourceTrackId' | 'rid' | 'createdAt'>;
+
+export interface SfuPull {
+  track: SfuTrackRecord;
+  publisherSessionId: string;
+  publisherTrackName: string;
+}
+
+export interface SfuActor {
+  userId: string;
+  authSessionId: string;
+  callId: string;
+  device: string;
+}
+
+export interface SfuPublishTrack {
+  mid: string;
+  kind: SfuTrackKind;
+}
+
+export interface SfuPullRequest {
+  userId: string;
+  kind: SfuTrackKind;
+  layer?: SimulcastLayer;
+}
+
+export interface SfuNegotiation {
+  sessionDescription?: SessionDescription;
+  requiresImmediateRenegotiation: boolean;
+}
+
+export interface GroupCallMediaRoutes {
+  openSession(actor: SfuActor): Promise<{ sessionId: string }>;
+  publish(
+    actor: SfuActor,
+    input: { sessionDescription: SessionDescription; tracks: SfuPublishTrack[] },
+  ): Promise<SfuNegotiation & { tracks: (SfuPublishTrack & { ok: boolean })[] }>;
+  pull(actor: SfuActor, input: { tracks: SfuPullRequest[] }): Promise<SfuNegotiation & { tracks: { userId: string; kind: SfuTrackKind; mid: string | null }[] }>;
+  renegotiate(actor: SfuActor, input: { sessionDescription: SessionDescription }): Promise<void>;
+  close(actor: SfuActor, input: { mids: string[]; sessionDescription?: SessionDescription }): Promise<SfuNegotiation>;
+  setLayers(actor: SfuActor, input: { tracks: { mid: string; layer: SimulcastLayer }[] }): Promise<void>;
+}
+
 export interface GroupCallMediaControl {
   grantLeases(callId: string, holders: LeaseHolder[], activeCount: number, purpose: AdmissionPurpose): Promise<LeaseGrantResult>;
   closeParticipant(participant: GroupParticipantRecord, options: { tail: boolean }): Promise<void>;

@@ -1,58 +1,10 @@
-import { generateKeyPairSync, randomBytes, sign, type KeyObject } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  buildCanonicalRequest,
-  EMPTY_BODY_SHA256,
-  NonceCache,
-  SessionSignatureVerifier,
-  sha256Base64Url,
-  SOCKET_JOIN_METHOD,
-  SOCKET_JOIN_PATH,
-} from '@/modules/users/user.session-signature.js';
+import { EMPTY_BODY_SHA256, NonceCache, SessionSignatureVerifier, SOCKET_JOIN_METHOD, SOCKET_JOIN_PATH } from '@/modules/users/user.session-signature.js';
 import { buildTestApp } from './support/build-test-app.js';
+import { createDeviceKey, loginWith, signedHeaders, signProof, type DeviceKey } from './support/signed-session.js';
 import { startSocketHarness, TEST_PASSWORD, waitForEvent, type TestClient } from './support/socket-harness.js';
-
-type TestApp = Awaited<ReturnType<typeof buildTestApp>>;
-
-interface DeviceKey {
-  publicKey: string;
-  privateKey: KeyObject;
-}
-
-function createDeviceKey(): DeviceKey {
-  const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  return { publicKey: pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'), privateKey: pair.privateKey };
-}
-
-function signProof(device: DeviceKey, userId: string, method: string, path: string, bodyHash: string, timestamp = Date.now()) {
-  const nonce = randomBytes(16).toString('base64url');
-  const canonical = buildCanonicalRequest(userId, { method, path, bodyHash }, { timestamp, nonce });
-  const signature = sign('sha256', Buffer.from(canonical), { key: device.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
-  return { timestamp, nonce, signature };
-}
-
-function signedHeaders(device: DeviceKey, userId: string, method: string, path: string, body?: string, timestamp?: number) {
-  const proof = signProof(device, userId, method, path, body === undefined ? EMPTY_BODY_SHA256 : sha256Base64Url(body), timestamp);
-  return { 'x-spark-timestamp': String(proof.timestamp), 'x-spark-nonce': proof.nonce, 'x-spark-signature': proof.signature };
-}
-
-async function loginWith(testApp: TestApp, nickname: string, devicePublicKey?: string) {
-  const authKey = randomBytes(32).toString('base64url');
-  await testApp.userService.registerAccount({
-    nickname,
-    avatar: 0,
-    password: authKey,
-    authSalt: randomBytes(16).toString('base64url'),
-    recoveryVerifier: randomBytes(32).toString('base64url'),
-  });
-  const response = await request(testApp.app)
-    .post('/api/users/login')
-    .send({ nickname, password: authKey, ...(devicePublicKey ? { devicePublicKey } : {}) });
-  expect(response.status).toBe(200);
-  const body = response.body as { user: { id: string }; sessionToken: string; deviceKeyBound: boolean };
-  return { userId: body.user.id, bearer: `Bearer ${body.user.id}:${body.sessionToken}`, deviceKeyBound: body.deviceKeyBound };
-}
 
 describe('session device binding over HTTP', () => {
   it('binds the key at login and requires a valid signature afterwards', async () => {

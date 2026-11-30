@@ -270,6 +270,25 @@ describe('sfu leases', () => {
     expect((await quota.snapshot()).committedBytes).toBe(0);
   });
 
+  it('refuses a renewal or top-up without a previous window, a top-up that moves the window end and a renewal that shortens it', async () => {
+    const { leases, quota, renewal, topUp } = await harness();
+    const renew = renewal();
+    const grow = topUp();
+    const malformed = [
+      { ...renew, previous: null },
+      { ...grow, previous: null },
+      { ...grow, next: { ...grow.next, coveredUntil: grow.next.coveredUntil + 1 } },
+      { ...grow, next: { ...grow.next, coveredUntil: grow.next.coveredUntil - 1 } },
+      { ...renew, next: { ...renew.next, coveredUntil: renew.previous.coveredUntil - 1 } },
+    ];
+    for (const request of malformed) {
+      expect(await leases.grant(request)).toBe(false);
+    }
+    expect((await quota.snapshot()).committedBytes).toBe(0);
+    expect(await leases.grant({ ...renew, next: { ...renew.next, coveredUntil: renew.previous.coveredUntil } })).toBe(false);
+    expect(await leases.grant(grow)).toBe(true);
+  });
+
   it.each([
     ['6 h of sfu in a day', 0, 6 * 3600],
     ['20 h of sfu in a month', 20 * 3600, 0],

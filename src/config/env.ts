@@ -5,6 +5,8 @@ import { validateWebPushEnv } from './web-push-env.js';
 
 const optionalSecret = z.preprocess((value) => (value === '' ? undefined : value), z.string().min(1).optional());
 
+const optionalHeaderToken = z.preprocess((value) => (value === '' ? undefined : value), z.string().regex(/^[\x21-\x7E]+$/).optional());
+
 const booleanFlag = z.preprocess(
   (value) => (typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase()) : value),
   z.boolean().default(false),
@@ -49,7 +51,7 @@ const envSchema = z.object({
   CLOUDFLARE_ANALYTICS_API_TOKEN: optionalSecret,
   GROUP_CALLS_ENABLED: booleanFlag,
   CLOUDFLARE_SFU_APP_ID: optionalCloudflareId,
-  CLOUDFLARE_SFU_APP_SECRET: optionalSecret,
+  CLOUDFLARE_SFU_APP_SECRET: optionalHeaderToken,
   WEB_PUSH_VAPID_PUBLIC_KEY: optionalSecret,
   WEB_PUSH_VAPID_PRIVATE_KEY: optionalSecret,
   WEB_PUSH_SUBJECT: optionalSecret,

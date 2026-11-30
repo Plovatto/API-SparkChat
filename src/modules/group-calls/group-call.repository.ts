@@ -1,5 +1,6 @@
-import { and, asc, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql, type Column, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type Column, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
+import { alias } from 'drizzle-orm/sqlite-core';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
 import { elapsedMsSql } from '../../database/elapsed-ms.js';
 import { groupCallInvites, groupCallParticipants, groupCalls, groupCallSfuSessions, groupCallTracks } from '../../database/schema.js';
@@ -19,10 +20,17 @@ import {
   type NewGroupCall,
   type NewInvite,
   type NewParticipant,
+  type NewSfuSession,
+  type NewSfuTrack,
   type ParticipantLease,
   type ParticipantLeaveReason,
+  type SfuPull,
+  type SfuSessionRecord,
+  type SfuTrackDirection,
+  type SfuTrackKind,
+  type SfuTrackRecord,
 } from './group-call.types.js';
-import type { SfuUsageSource } from './sfu-lease.js';
+import type { LeaseCoverage, SfuUsageSource } from './sfu-lease.js';
 
 const LIVE_PARTICIPANT_INDEX = 'group_call_participants.user_id';
 const LIVE_ROOM_INDEX = 'group_calls.room_id';
@@ -40,6 +48,16 @@ function toCallRecord(row: typeof groupCalls.$inferSelect): GroupCallRecord {
 
 function toParticipantRecord(row: typeof groupCallParticipants.$inferSelect): GroupParticipantRecord {
   return { ...row, leaveReason: row.leaveReason as ParticipantLeaveReason | null };
+}
+
+function toTrackRecord(row: typeof groupCallTracks.$inferSelect): SfuTrackRecord {
+  return { ...row, direction: row.direction as SfuTrackDirection, kind: row.kind as SfuTrackKind };
+}
+
+const sourceTracks = alias(groupCallTracks, 'source_tracks');
+
+function openSession() {
+  return and(isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt));
 }
 
 function toInviteRecord(row: typeof groupCallInvites.$inferSelect): GroupInviteRecord {
@@ -398,6 +416,170 @@ export class GroupCallRepository implements SfuUsageSource {
       ),
     );
     return counts.some((count) => count > 0);
+  }
+
+  async insertSession(row: NewSfuSession): Promise<void> {
+    await this.db.insert(groupCallSfuSessions).values(row);
+  }
+
+  async openSessionFor(participantId: string): Promise<SfuSessionRecord | null> {
+    const [row] = await this.db
+      .select()
+      .from(groupCallSfuSessions)
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), openSession()))
+      .orderBy(desc(groupCallSfuSessions.createdAt))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async unclosedSessionsOf(participantId: string): Promise<SfuSessionRecord[]> {
+    return this.db
+      .select()
+      .from(groupCallSfuSessions)
+      .where(and(eq(groupCallSfuSessions.participantId, participantId), isNull(groupCallSfuSessions.closedAt)))
+      .orderBy(asc(groupCallSfuSessions.createdAt));
+  }
+
+  async unclosedSessions(): Promise<SfuSessionRecord[]> {
+    return this.db.select().from(groupCallSfuSessions).where(isNull(groupCallSfuSessions.closedAt)).orderBy(asc(groupCallSfuSessions.createdAt));
+  }
+
+  async overdueSessions(beforeMs: number): Promise<SfuSessionRecord[]> {
+    const { closedAt, closeRequestedAt } = groupCallSfuSessions;
+    return this.db
+      .select()
+      .from(groupCallSfuSessions)
+      .where(and(isNull(closedAt), isNotNull(closeRequestedAt), lte(closeRequestedAt, beforeMs)))
+      .orderBy(asc(closeRequestedAt));
+  }
+
+  async participantIdsOf(callId: string): Promise<string[]> {
+    const rows = await this.db.select({ id: groupCallParticipants.id }).from(groupCallParticipants).where(eq(groupCallParticipants.callId, callId));
+    return rows.map((row) => row.id);
+  }
+
+  async insertTracks(rows: NewSfuTrack[]): Promise<void> {
+    if (rows.length > 0) {
+      await this.db.insert(groupCallTracks).values(rows);
+    }
+  }
+
+  async openTracks(sessionId: string): Promise<SfuTrackRecord[]> {
+    const rows = await this.db
+      .select()
+      .from(groupCallTracks)
+      .where(and(eq(groupCallTracks.sessionId, sessionId), isNull(groupCallTracks.closedAt)))
+      .orderBy(asc(groupCallTracks.createdAt), sql`rowid`);
+    return rows.map(toTrackRecord);
+  }
+
+  async openPullCounts(sessionId: string): Promise<LeaseCoverage> {
+    const rows = await this.db
+      .select({ kind: groupCallTracks.kind, count: sql<number>`COUNT(*)` })
+      .from(groupCallTracks)
+      .leftJoin(sourceTracks, eq(sourceTracks.id, groupCallTracks.sourceTrackId))
+      .where(and(eq(groupCallTracks.sessionId, sessionId), eq(groupCallTracks.direction, 'pull'), isNull(groupCallTracks.closedAt), isNull(sourceTracks.closedAt)))
+      .groupBy(groupCallTracks.kind);
+    return rows.reduce<LeaseCoverage>(
+      (coverage, row) =>
+        row.kind === 'audio' ? { ...coverage, audio: coverage.audio + Number(row.count) } : { ...coverage, video: coverage.video + Number(row.count) },
+      { audio: 0, video: 0 },
+    );
+  }
+
+  async findOpenPublished(callId: string, userId: string, kind: SfuTrackKind): Promise<{ track: SfuTrackRecord; sessionId: string } | null> {
+    const [row] = await this.db
+      .select({ track: groupCallTracks, sessionId: groupCallSfuSessions.id })
+      .from(groupCallTracks)
+      .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
+      .innerJoin(groupCallParticipants, eq(groupCallParticipants.id, groupCallSfuSessions.participantId))
+      .where(
+        and(
+          eq(groupCallTracks.callId, callId),
+          eq(groupCallTracks.direction, 'publish'),
+          eq(groupCallTracks.kind, kind),
+          isNull(groupCallTracks.closedAt),
+          isNull(groupCallTracks.closeRequestedAt),
+          eq(groupCallSfuSessions.callId, callId),
+          eq(groupCallSfuSessions.userId, userId),
+          openSession(),
+          eq(groupCallParticipants.callId, callId),
+          eq(groupCallParticipants.userId, userId),
+          isNull(groupCallParticipants.leftAt),
+        ),
+      )
+      .orderBy(desc(groupCallTracks.createdAt))
+      .limit(1);
+    return row ? { track: toTrackRecord(row.track), sessionId: row.sessionId } : null;
+  }
+
+  async openScreenOwner(callId: string): Promise<string | null> {
+    const [row] = await this.db
+      .select({ userId: groupCallSfuSessions.userId })
+      .from(groupCallTracks)
+      .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
+      .where(and(eq(groupCallTracks.callId, callId), eq(groupCallTracks.direction, 'publish'), eq(groupCallTracks.kind, 'screen'), isNull(groupCallTracks.closedAt)))
+      .limit(1);
+    return row?.userId ?? null;
+  }
+
+  async openPullsWithSource(sessionId: string): Promise<SfuPull[]> {
+    return this.openPulls(eq(groupCallTracks.sessionId, sessionId));
+  }
+
+  async openVideoPulls(callId?: string): Promise<SfuPull[]> {
+    return this.openPulls(and(inArray(groupCallTracks.kind, ['camera', 'screen']), callId === undefined ? undefined : eq(groupCallTracks.callId, callId)));
+  }
+
+  async markCloseRequested(trackIds: string[], nowMs: number): Promise<void> {
+    if (trackIds.length > 0) {
+      await this.db
+        .update(groupCallTracks)
+        .set({ closeRequestedAt: nowMs })
+        .where(and(inArray(groupCallTracks.id, trackIds), isNull(groupCallTracks.closedAt), isNull(groupCallTracks.closeRequestedAt)));
+    }
+  }
+
+  async markClosed(trackIds: string[], nowMs: number): Promise<void> {
+    if (trackIds.length > 0) {
+      await this.db
+        .update(groupCallTracks)
+        .set({ closedAt: nowMs, closeRequestedAt: sql`COALESCE(${groupCallTracks.closeRequestedAt}, ${nowMs})` })
+        .where(and(inArray(groupCallTracks.id, trackIds), isNull(groupCallTracks.closedAt)));
+    }
+  }
+
+  async setRid(trackIds: string[], rid: string): Promise<void> {
+    if (trackIds.length > 0) {
+      await this.db
+        .update(groupCallTracks)
+        .set({ rid })
+        .where(and(inArray(groupCallTracks.id, trackIds), isNull(groupCallTracks.closedAt)));
+    }
+  }
+
+  async markSessionCloseRequested(sessionId: string, nowMs: number): Promise<void> {
+    await this.db
+      .update(groupCallSfuSessions)
+      .set({ closeRequestedAt: nowMs })
+      .where(and(eq(groupCallSfuSessions.id, sessionId), isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt)));
+  }
+
+  async markSessionClosed(sessionId: string, nowMs: number): Promise<void> {
+    await this.db
+      .update(groupCallSfuSessions)
+      .set({ closedAt: nowMs, closeRequestedAt: sql`COALESCE(${groupCallSfuSessions.closeRequestedAt}, ${nowMs})` })
+      .where(and(eq(groupCallSfuSessions.id, sessionId), isNull(groupCallSfuSessions.closedAt)));
+  }
+
+  private async openPulls(condition: SQL | undefined): Promise<SfuPull[]> {
+    const rows = await this.db
+      .select({ track: groupCallTracks, publisherSessionId: sourceTracks.sessionId, publisherTrackName: sourceTracks.trackName })
+      .from(groupCallTracks)
+      .innerJoin(sourceTracks, eq(sourceTracks.id, groupCallTracks.sourceTrackId))
+      .where(and(eq(groupCallTracks.direction, 'pull'), isNull(groupCallTracks.closedAt), condition))
+      .orderBy(asc(groupCallTracks.createdAt), asc(groupCallTracks.mid));
+    return rows.map((row) => ({ track: toTrackRecord(row.track), publisherSessionId: row.publisherSessionId, publisherTrackName: row.publisherTrackName }));
   }
 
   private async findCall(condition: SQL | undefined): Promise<GroupCallRecord | null> {

@@ -112,12 +112,38 @@ describe('cloudflare sfu provider', () => {
     expect(sent()).toEqual({ sessionDescription: ANSWER });
   });
 
-  it('updates the preferred rid of remote tracks', async () => {
+  it('updates the preferred rid of remote tracks with the publisher session and track name', async () => {
     const { sfu, calls, sent, respond } = setup();
     respond({ tracks: [{ mid: '2' }] });
-    expect(await sfu.updateRids('s1', [{ mid: '2', preferredRid: 'l' }])).toEqual([{ mid: '2' }]);
+    const track = { mid: '2', sessionId: 'publisher', trackName: 'camera-1', preferredRid: 'l', location: 'local', bidirectionalMediaStream: true };
+    expect(await sfu.updateRids('s1', [track])).toEqual([{ mid: '2' }]);
     expect(calls[0]).toMatchObject({ url: `${BASE}/apps/${APP}/sessions/s1/tracks/update`, method: 'PUT' });
-    expect(sent()).toEqual({ tracks: [{ location: 'remote', mid: '2', simulcast: { preferredRid: 'l' } }] });
+    expect(sent()).toEqual({ tracks: [{ location: 'remote', mid: '2', sessionId: 'publisher', trackName: 'camera-1', simulcast: { preferredRid: 'l' } }] });
+  });
+
+  it('refuses more than 64 tracks in one publish, pull or layer update without sending', async () => {
+    const { sfu, calls } = setup();
+    const many = range(65);
+    await expect(sfu.addRemoteTracks('s1', many.map((name) => ({ sessionId: 'p', trackName: name })))).rejects.toThrow();
+    await expect(sfu.addLocalTracks('s1', OFFER, many.map((mid) => ({ mid, trackName: mid })))).rejects.toThrow();
+    await expect(sfu.updateRids('s1', many.map((mid) => ({ mid, sessionId: 'p', trackName: mid, preferredRid: 'l' })))).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an offer with nothing to close', async () => {
+    const { sfu, calls } = setup();
+    await expect(sfu.closeTracks('s1', [], OFFER)).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('closes the mids given at call time even if the caller changes its array', async () => {
+    const { sfu, sent } = setup();
+    const mids = ['0', '1'];
+    const closing = sfu.closeTracks('s1', mids);
+    mids.push('2');
+    mids[0] = 'x';
+    await closing;
+    expect(sent().tracks).toEqual([{ mid: '0' }, { mid: '1' }]);
   });
 
   it('force closes without sdp and in chunks of 64', async () => {
@@ -252,6 +278,9 @@ describe('sfu environment', () => {
     { CLOUDFLARE_SFU_APP_ID: APP, CLOUDFLARE_SFU_APP_SECRET: '' },
     { CLOUDFLARE_SFU_APP_ID: '', CLOUDFLARE_SFU_APP_SECRET: SECRET },
     { CLOUDFLARE_SFU_APP_ID: 'not-an-app-id', CLOUDFLARE_SFU_APP_SECRET: SECRET },
+    { CLOUDFLARE_SFU_APP_ID: APP, CLOUDFLARE_SFU_APP_SECRET: 'secret with space' },
+    { CLOUDFLARE_SFU_APP_ID: APP, CLOUDFLARE_SFU_APP_SECRET: 'secret\nwith-newline' },
+    { CLOUDFLARE_SFU_APP_ID: APP, CLOUDFLARE_SFU_APP_SECRET: 'segredo-é' },
   ])('rejects incomplete or malformed sfu credentials', async (values) => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(loadEnv(values)).rejects.toThrow('Invalid environment variables');

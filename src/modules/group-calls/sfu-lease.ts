@@ -94,6 +94,16 @@ export function planLease(current: ParticipantLease | null, coverage: LeaseCover
   return { request: { previous, next, purpose: 'top-up' }, lease: { window: next, expiresAtMs: current.expiresAtMs } };
 }
 
+function extendsPrevious(previous: LeaseWindow | null, next: LeaseWindow, purpose: LeasePurpose): boolean {
+  if (purpose === 'open' || purpose === 'join') {
+    return true;
+  }
+  if (previous === null) {
+    return false;
+  }
+  return purpose === 'top-up' ? next.coveredUntil === previous.coveredUntil : next.coveredUntil >= previous.coveredUntil;
+}
+
 export class SfuLeases {
   constructor(
     private readonly quota: RealtimeQuota,
@@ -103,6 +113,9 @@ export class SfuLeases {
   ) {}
 
   async grant({ userId, previous, next, purpose }: LeaseRequest): Promise<boolean> {
+    if (!extendsPrevious(previous, next, purpose)) {
+      return false;
+    }
     const current = this.now();
     if (await this.userLimitReached(userId, current)) {
       return false;
