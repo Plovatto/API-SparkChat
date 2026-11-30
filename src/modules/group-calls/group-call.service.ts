@@ -552,6 +552,7 @@ export class GroupCallService {
     await this.removeNonMember(callId, userId);
     if (inviteId !== null && (await this.repository.settleInvite(inviteId, 'cancelled'))) {
       this.endRing(callId, userId, 'cancelled');
+      await this.announceInvite(callId, userId, 'expired');
     }
     throw AppError.of('groupCall.inviteRefused');
   }

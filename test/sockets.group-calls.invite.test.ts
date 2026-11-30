@@ -385,10 +385,18 @@ describe('upgrade and invite review fixes', () => {
     });
     const left = waitForEvent(carol.client, 'group-call:left');
     const ringEnded = waitForEvent(carolTab, 'group-call:ring-ended');
+    await settle();
+    const aliceUpdates = collectEvents<InviteUpdate>(alice.client, 'group-call:invite-update');
+    const bobUpdates = collectEvents<InviteUpdate>(bob.client, 'group-call:invite-update');
+    const carolUpdates = collectEvents<InviteUpdate>(carol.client, 'group-call:invite-update');
 
     expect((await errorOf(carol.client, 'group-call:join', { callId, device: carol.device })).code).toBe('groupCall.inviteRefused');
     expect(await left).toEqual({ callId, reason: 'removed' });
     expect(await ringEnded).toEqual({ callId });
+    await settle();
+    expect(aliceUpdates).toEqual([{ callId, inviteeId: carol.id, outcome: 'expired' }]);
+    expect(bobUpdates).toEqual([{ callId, inviteeId: carol.id, outcome: 'expired' }]);
+    expect(carolUpdates).toEqual([]);
     expect(await inviteStates(h, callId, carol.id)).toEqual(['cancelled']);
     expect((await liveRows(h, callId)).map((row) => row.userId).sort()).toEqual([alice.id, bob.id].sort());
   });
@@ -406,9 +414,15 @@ describe('upgrade and invite review fixes', () => {
       return outcome;
     });
     const left = waitForEvent(dave.client, 'group-call:left');
+    await settle();
+    const carolUpdates = collectEvents<InviteUpdate>(carol.client, 'group-call:invite-update');
+    const daveUpdates = collectEvents<InviteUpdate>(dave.client, 'group-call:invite-update');
 
     expect((await errorOf(dave.client, 'group-call:join', { callId, device: dave.device })).code).toBe('groupCall.inviteRefused');
     expect(await left).toEqual({ callId, reason: 'removed' });
+    await settle();
+    expect(carolUpdates).toEqual([{ callId, inviteeId: dave.id, outcome: 'expired' }]);
+    expect(daveUpdates).toEqual([]);
     expect(await inviteStates(h, callId, dave.id)).toEqual(['cancelled']);
     expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(dave.id);
   });
