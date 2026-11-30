@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { eq, gt, lte, sql } from 'drizzle-orm';
+import { and, eq, gt, lte, sql } from 'drizzle-orm';
 import type { LibSQLDatabase } from 'drizzle-orm/libsql';
 import { realtimeCommitments } from '../../database/schema.js';
 import type * as schema from '../../database/schema.js';
@@ -7,19 +7,23 @@ import type * as schema from '../../database/schema.js';
 export class RealtimeCommitmentRepository {
   constructor(private readonly db: LibSQLDatabase<typeof schema>) {}
 
-  async pendingBytes(nowMs: number): Promise<number> {
+  async pendingBytes(afterMs: number): Promise<number> {
     const [row] = await this.db
       .select({ total: sql<number>`COALESCE(SUM(${realtimeCommitments.bytes}), 0)` })
       .from(realtimeCommitments)
-      .where(gt(realtimeCommitments.expiresAt, nowMs));
+      .where(gt(realtimeCommitments.expiresAt, afterMs));
     return Number(row?.total ?? 0);
   }
 
-  async add(bytes: number, nowMs: number, expiresAt: number): Promise<string> {
+  async liveCount(userId: string, nowMs: number): Promise<number> {
+    return this.db.$count(realtimeCommitments, and(eq(realtimeCommitments.userId, userId), gt(realtimeCommitments.expiresAt, nowMs)));
+  }
+
+  async add(commitment: { userId: string; bytes: number; expiresAt: number }, settledBeforeMs: number): Promise<string> {
     const id = randomUUID();
     await this.db.batch([
-      this.db.delete(realtimeCommitments).where(lte(realtimeCommitments.expiresAt, nowMs)),
-      this.db.insert(realtimeCommitments).values({ id, bytes, expiresAt }),
+      this.db.delete(realtimeCommitments).where(lte(realtimeCommitments.expiresAt, settledBeforeMs)),
+      this.db.insert(realtimeCommitments).values({ id, ...commitment }),
     ]);
     return id;
   }

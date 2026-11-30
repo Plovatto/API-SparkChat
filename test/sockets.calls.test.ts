@@ -785,6 +785,19 @@ describe('TURN credentials', () => {
     expect(turn.generateSpy).not.toHaveBeenCalled();
   });
 
+  it('falls back to STUN without ending the call when the commitment cannot be stored', async () => {
+    const turn = fakeTurn();
+    const { h, room, aliceClient, bobClient } = await setup({ turn });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    vi.spyOn(h.realtimeQuota, 'commit').mockRejectedValueOnce(new Error('database down'));
+
+    const result = waitForEvent<Record<string, unknown>>(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    expect(await result).toMatchObject({ iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }] });
+    expect(turn.generateSpy).not.toHaveBeenCalled();
+  });
+
   it('keeps a credential committed until it expires, even after the call ends', async () => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn });

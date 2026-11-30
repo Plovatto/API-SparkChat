@@ -4,6 +4,7 @@ import type { RealtimeCommitmentRepository } from './quota.repository.js';
 
 const METER_INTERVAL_MS = 60_000;
 const METER_MAX_AGE_MS = 10 * 60_000;
+export const MAX_LIVE_COMMITMENTS_PER_USER = 6;
 
 export interface UsageMeter {
   measuredBytes(fromDay: string, toDay: string): Promise<number>;
@@ -39,13 +40,13 @@ export class RealtimeQuota {
   async snapshot(): Promise<QuotaSnapshot> {
     const current = this.now();
     await this.refreshMeasurement(current);
-    const committedBytes = await this.repository.pendingBytes(current);
+    const committedBytes = await this.repository.pendingBytes(this.settledBefore(current));
     const usedBytes = this.measurement?.bytes ?? 0;
     const healthy = this.measurement !== null && current - this.measurement.at <= METER_MAX_AGE_MS;
     return { usedBytes, committedBytes, level: quotaLevel(usedBytes), healthy };
   }
 
-  commit(bytes: number, ttlMs: number): Promise<string | null> {
+  commit(userId: string, bytes: number, ttlMs: number): Promise<string | null> {
     return this.exclusive(async () => {
       if (!Number.isSafeInteger(bytes) || bytes <= 0) {
         return null;
@@ -55,12 +56,19 @@ export class RealtimeQuota {
         return null;
       }
       const current = this.now();
-      return this.repository.add(bytes, current, current + ttlMs);
+      if ((await this.repository.liveCount(userId, current)) >= MAX_LIVE_COMMITMENTS_PER_USER) {
+        return null;
+      }
+      return this.repository.add({ userId, bytes, expiresAt: current + ttlMs }, this.settledBefore(current));
     });
   }
 
   release(id: string): Promise<void> {
     return this.repository.remove(id);
+  }
+
+  private settledBefore(current: number): number {
+    return this.measurement ? Math.min(this.measurement.at, current) : 0;
   }
 
   private async refreshMeasurement(current: number): Promise<void> {

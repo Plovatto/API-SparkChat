@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "4605ab3d-5281-406a-8907-8ab2cd58cac4",
+  "id": "bf19fd97-3457-4467-b389-547eb6bac2de",
   "prevId": "a8fa0a1b-e718-46ac-bcf8-f307794650ed",
   "tables": {
     "ai_daily_usage": {
@@ -806,6 +806,13 @@
           "name": "id",
           "type": "text",
           "primaryKey": true,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
           "notNull": true,
           "autoincrement": false
         },

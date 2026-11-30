@@ -309,6 +309,7 @@ export const realtimeCommitments = sqliteTable(
   'realtime_commitments',
   {
     id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
     bytes: integer('bytes').notNull(),
     expiresAt: integer('expires_at').notNull(),
   },

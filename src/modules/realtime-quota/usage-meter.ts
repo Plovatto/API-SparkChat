@@ -4,43 +4,34 @@ import type { UsageMeter } from './quota.service.js';
 const GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
 const REQUEST_TIMEOUT_MS = 5000;
 
+const DATASETS = ['callsTurnUsageAdaptiveGroups', 'callsUsageAdaptiveGroups'] as const;
+
+const totalsSchema = z.array(z.object({ sum: z.object({ egressBytes: z.number().nonnegative() }) }));
+
 const responseSchema = z.object({
   errors: z.array(z.unknown()).nullish(),
   data: z.object({
     viewer: z.object({
       accounts: z
-        .array(
-          z.object({
-            callsTurnUsageAdaptiveGroups: z.array(z.object({ sum: z.object({ egressBytes: z.number().nonnegative() }) })),
-          }),
-        )
+        .array(z.object({ callsTurnUsageAdaptiveGroups: totalsSchema, callsUsageAdaptiveGroups: totalsSchema }))
         .length(1),
     }),
   }),
 });
 
-export interface CloudflareTurnMeterOptions {
+export interface CloudflareUsageMeterOptions {
   accountId: string;
   apiToken: string;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 function usageQuery(accountId: string, fromDay: string, toDay: string): string {
-  return `query {
-    viewer {
-      accounts(filter: { accountTag: ${JSON.stringify(accountId)} }) {
-        callsTurnUsageAdaptiveGroups(
-          filter: { date_geq: ${JSON.stringify(fromDay)}, date_leq: ${JSON.stringify(toDay)} }
-          limit: 1
-        ) {
-          sum { egressBytes }
-        }
-      }
-    }
-  }`;
+  const filter = `date_geq: ${JSON.stringify(fromDay)}, date_leq: ${JSON.stringify(toDay)}`;
+  const totals = DATASETS.map((dataset) => `${dataset}(filter: { ${filter} }, limit: 1) { sum { egressBytes } }`);
+  return `query { viewer { accounts(filter: { accountTag: ${JSON.stringify(accountId)} }) { ${totals.join(' ')} } } }`;
 }
 
-export function createCloudflareTurnMeter({ accountId, apiToken, fetchImpl = fetch }: CloudflareTurnMeterOptions): UsageMeter {
+export function createCloudflareUsageMeter({ accountId, apiToken, fetchImpl = fetch }: CloudflareUsageMeterOptions): UsageMeter {
   if (!/^[0-9a-f]{32}$/i.test(accountId)) {
     throw new Error('Invalid Cloudflare account id');
   }
@@ -60,7 +51,7 @@ export function createCloudflareTurnMeter({ accountId, apiToken, fetchImpl = fet
         throw new Error('Cloudflare analytics returned errors');
       }
       const [account] = parsed.data.viewer.accounts;
-      return (account?.callsTurnUsageAdaptiveGroups ?? []).reduce((total, group) => total + group.sum.egressBytes, 0);
+      return DATASETS.flatMap((dataset) => account?.[dataset] ?? []).reduce((total, group) => total + group.sum.egressBytes, 0);
     },
   };
 }

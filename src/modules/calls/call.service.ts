@@ -855,16 +855,21 @@ export class CallService {
   }
 
   private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole): Promise<TurnCredential | null> {
-    const commitmentId = await this.budget.commitRelay();
-    if (!commitmentId) {
-      return null;
-    }
+    let commitmentId: string | null = null;
     let credential;
     try {
+      commitmentId = await this.budget.commitRelay(roleUserId(call, role));
+      if (!commitmentId) {
+        return null;
+      }
       credential = await provider.generate(TURN_TTL_SECONDS);
     } catch (err) {
-      await this.budget.releaseRelay(commitmentId);
       logger.warn({ err: describeError(err), callId: call.id }, 'TURN credential issuance failed');
+      if (commitmentId) {
+        await this.budget.releaseRelay(commitmentId).catch((releaseError: unknown) => {
+          logger.warn({ err: describeError(releaseError), callId: call.id }, 'TURN commitment release failed');
+        });
+      }
       return null;
     }
 

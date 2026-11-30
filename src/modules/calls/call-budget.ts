@@ -60,8 +60,8 @@ export class CallBudget {
     return snapshot;
   }
 
-  async commitRelay(): Promise<string | null> {
-    const id = await this.quota.commit(RELAY_CREDENTIAL_BYTES, RELAY_COMMITMENT_MS);
+  async commitRelay(userId: string): Promise<string | null> {
+    const id = await this.quota.commit(userId, RELAY_CREDENTIAL_BYTES, RELAY_COMMITMENT_MS);
     this.invalidate();
     return id;
   }

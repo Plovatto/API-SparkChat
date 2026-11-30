@@ -13,7 +13,7 @@ import {
   CallService,
   createCloudflareTurnProvider,
 } from './modules/calls/index.js';
-import { createCloudflareTurnMeter, RealtimeCommitmentRepository, RealtimeQuota } from './modules/realtime-quota/index.js';
+import { createCloudflareUsageMeter, RealtimeCommitmentRepository, RealtimeQuota } from './modules/realtime-quota/index.js';
 import { AvatarRepository, AvatarService } from './modules/avatars/index.js';
 import { createGifProvider } from './modules/gifs/index.js';
 import { AiService, AiUsageLimiter, AiUsageRepository, createGeminiRouter, currentUsageDate, ensureAssistantUser, loadAssistantIdentity } from './modules/ai/index.js';
@@ -259,14 +259,14 @@ const turnProvider =
   env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN
     ? createCloudflareTurnProvider({ keyId: env.CLOUDFLARE_TURN_KEY_ID, apiToken: env.CLOUDFLARE_TURN_API_TOKEN })
     : null;
-const turnMeter =
+const usageMeter =
   env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_ANALYTICS_API_TOKEN
-    ? createCloudflareTurnMeter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN })
+    ? createCloudflareUsageMeter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN })
     : undefined;
-if (turnProvider && !turnMeter) {
+if (turnProvider && !usageMeter) {
   logger.warn('TURN relay disabled: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN are required to guard the free tier');
 }
-const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(db), { meter: turnMeter });
+const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(db), { meter: usageMeter });
 const vapid = webPushVapidConfig(env);
 const pushService = new PushService({
   publicKey: vapid?.publicKey ?? null,
