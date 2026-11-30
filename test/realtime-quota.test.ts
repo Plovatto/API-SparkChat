@@ -37,7 +37,7 @@ describe('quota level', () => {
     [0, 'normal'],
     [600 * GB - 1, 'normal'],
     [600 * GB, 'low-video'],
-    [750 * GB, 'audio-only'],
+    [750 * GB, 'high-usage'],
     [850 * GB, 'no-new-calls'],
     [900 * GB, 'exhausted'],
     [2000 * GB, 'exhausted'],

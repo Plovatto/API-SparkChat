@@ -704,8 +704,9 @@ describe('TURN credentials', () => {
 
   it.each([
     [0.6, 'video-360', true],
-    [0.75, 'audio-only-relay', true],
-    [0.9, 'audio-only-relay', false],
+    [0.75, 'video-360', true],
+    [0.85, 'video-360', true],
+    [0.9, 'video-360', false],
   ])('applies the budget step at %s of the free tier', async (ratio, degrade, relayAvailable) => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes: () => Math.round(ratio * FREE_ALLOWANCE_BYTES) });

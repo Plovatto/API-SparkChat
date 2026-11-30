@@ -6,7 +6,7 @@ export type CallEndReason = 'completed' | 'missed' | 'declined' | 'cancelled' | 
 
 export type CallRole = 'caller' | 'callee';
 
-export type CallDegrade = 'none' | 'video-360' | 'audio-only-relay';
+export type CallDegrade = 'none' | 'video-360';
 
 export const RING_TIMEOUT_MS = 45_000;
 export const HEARTBEAT_TIMEOUT_MS = 180_000;

@@ -323,7 +323,7 @@ describe('group call lifecycle', () => {
     ]);
     expect(media(h).grants[3]?.previous).toEqual({ coverage: { audio: 2, video: 3 }, coveredUntil: coveredUntil[0] });
     const rows = await liveRows(h, callId);
-    expect(rows.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[3, 3], [3, 3], [3, 3], [3, 0]]);
+    expect(rows.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[3, 4], [3, 4], [3, 4], [3, 4]]);
     expect(rows.slice(0, 3).map((row) => row.leaseCoveredUntil)).toEqual(coveredUntil);
   });
 

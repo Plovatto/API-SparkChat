@@ -15,7 +15,7 @@ export interface CallSocketDeps {
 export const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
 export const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
 export const kindSchema = z.enum(['voice', 'video']);
-const degradeSchema = z.enum(['none', 'video-360', 'audio-only-relay']);
+const degradeSchema = z.enum(['none', 'video-360']);
 const endReasonSchema = z.enum(['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed', 'connection-lost']);
 export const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
 

@@ -55,7 +55,7 @@ const invitePayloadSchema = z.object({
 
 const originSchema = z.enum(['room', 'private']);
 const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
-const degradeSchema = z.enum(['none', 'video-low', 'audio-only']);
+const degradeSchema = z.enum(['none', 'video-low']);
 const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-restart', 'quota-exhausted', 'cancelled']);
 const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
 

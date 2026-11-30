@@ -37,9 +37,9 @@ export interface SfuUsageSource {
 const DEGRADE_BY_LEVEL: Record<QuotaLevel, GroupDegrade> = {
   normal: 'none',
   'low-video': 'video-low',
-  'audio-only': 'audio-only',
-  'no-new-calls': 'audio-only',
-  exhausted: 'audio-only',
+  'high-usage': 'video-low',
+  'no-new-calls': 'video-low',
+  exhausted: 'video-low',
 };
 
 const NO_COVERAGE: LeaseCoverage = { audio: 0, video: 0 };
@@ -49,7 +49,7 @@ export function degradeFor(level: QuotaLevel): GroupDegrade {
 }
 
 export function videoAllowed(level: QuotaLevel): boolean {
-  return degradeFor(level) !== 'audio-only';
+  return level !== 'exhausted';
 }
 
 export function coverageFor(activeParticipants: number, level: QuotaLevel): LeaseCoverage {

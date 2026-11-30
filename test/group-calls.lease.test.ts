@@ -163,12 +163,16 @@ describe('sfu lease sizing', () => {
 
   it('never credits coverage that shrinks', () => {
     const first = nextLeaseWindow(coverageFor(8, 'normal'), 0);
-    const next = nextLeaseWindow(coverageFor(3, 'audio-only'), 240_000);
+    const next = nextLeaseWindow(coverageFor(3, 'high-usage'), 240_000);
     expect(commitmentBytes(first, next, 240_000)).toBe(leaseBytes(next.coverage, 240_000));
   });
 
-  it('sizes audio only from 75%', () => {
-    expect(coverageFor(8, 'audio-only')).toEqual({ audio: 7, video: 0 });
+  it.each<[QuotaLevel]>([['high-usage'], ['no-new-calls']])('keeps video in the coverage at %s', (level) => {
+    expect(coverageFor(8, level)).toEqual({ audio: 7, video: 8 });
+  });
+
+  it('covers no video once exhausted', () => {
+    expect(coverageFor(8, 'exhausted')).toEqual({ audio: 7, video: 0 });
   });
 
   it('never goes below zero pulls', () => {
@@ -179,9 +183,9 @@ describe('sfu lease sizing', () => {
   it.each<[QuotaLevel, boolean, string]>([
     ['normal', true, 'none'],
     ['low-video', true, 'video-low'],
-    ['audio-only', false, 'audio-only'],
-    ['no-new-calls', false, 'audio-only'],
-    ['exhausted', false, 'audio-only'],
+    ['high-usage', true, 'video-low'],
+    ['no-new-calls', true, 'video-low'],
+    ['exhausted', false, 'video-low'],
   ])('at %s allows video: %s and degrades to %s', (level, video, degrade) => {
     expect(videoAllowed(level)).toBe(video);
     expect(degradeFor(level)).toBe(degrade);

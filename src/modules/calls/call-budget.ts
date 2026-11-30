@@ -14,9 +14,9 @@ export const DAILY_MEDIA_SECONDS_PER_USER = 6 * 3600;
 const DEGRADE_BY_LEVEL: Record<QuotaLevel, CallDegrade> = {
   normal: 'none',
   'low-video': 'video-360',
-  'audio-only': 'audio-only-relay',
-  'no-new-calls': 'audio-only-relay',
-  exhausted: 'audio-only-relay',
+  'high-usage': 'video-360',
+  'no-new-calls': 'video-360',
+  exhausted: 'video-360',
 };
 
 export interface BudgetSnapshot {
