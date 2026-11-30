@@ -2,9 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
-import { monthKey } from '@/modules/calls/call-budget.js';
+import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
 import { CallBudget, CallRateLimiter, CallService } from '@/modules/calls/index.js';
 import type { TurnCredential, TurnProvider } from '@/modules/calls/turn-credentials.js';
+import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import { collectEvents, settle, startSocketHarness, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
@@ -78,10 +79,10 @@ function fakeTurn(): FakeTurn {
   return turn;
 }
 
-async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean } = {}) {
+async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number } = {}) {
   clock.now = Date.UTC(2026, 5, 15, 12, 0, 0);
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }) },
+    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}) },
   });
   harness = h;
   const alice = await h.createAccount('Alice');
@@ -94,6 +95,11 @@ async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?:
   const aliceClient = await h.connectAs(alice);
   const bobClient = await h.connectAs(bob);
   return { h, alice, bob, carol, room, aliceClient, bobClient };
+}
+
+async function relaySeconds(h: Awaited<ReturnType<typeof startSocketHarness>>, callId: string): Promise<number> {
+  const [call] = (await h.callRepository.findOpen()).filter((open) => open.id === callId);
+  return call ? relaySecondsOf(call, 'caller', clock.now) + relaySecondsOf(call, 'callee', clock.now) : 0;
 }
 
 async function beat(client: TestClient, callId: string, relayed: boolean): Promise<void> {
@@ -741,13 +747,11 @@ describe('TURN credentials', () => {
 
   it.each([
     [0.6, 'video-360', true],
-    [0.8, 'audio-only-relay', true],
-    [0.95, 'audio-only-relay', false],
+    [0.75, 'audio-only-relay', true],
+    [0.9, 'audio-only-relay', false],
   ])('applies the budget step at %s of the free tier', async (ratio, degrade, relayAvailable) => {
     const turn = fakeTurn();
-    const { h, room, aliceClient, bobClient } = await setup({ turn });
-    await h.callRepository.addUsage(monthKey(clock.now), Math.round(ratio * 1_000_000_000_000));
-    h.callBudget.invalidate();
+    const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes: () => Math.round(ratio * FREE_ALLOWANCE_BYTES) });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
     await answer(aliceClient, bobClient, callId);
 
@@ -769,7 +773,59 @@ describe('TURN credentials', () => {
     expect(turn.generateSpy).not.toHaveBeenCalled();
   });
 
-  it('counts live relayed calls against the budget and stores the estimate when they end', async () => {
+  it('refuses a relay credential that could cross the hard stop', async () => {
+    const turn = fakeTurn();
+    const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes: () => HARD_STOP_BYTES - RELAY_CREDENTIAL_BYTES + 1 });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+
+    const result = waitForEvent<Record<string, unknown>>(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    expect(await result).toMatchObject({ iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }] });
+    expect(turn.generateSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps a credential committed until it expires, even after the call ends', async () => {
+    const turn = fakeTurn();
+    const { h, room, aliceClient, bobClient } = await setup({ turn });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const issued = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await issued;
+
+    const ended = waitForEvent(bobClient, 'call:ended');
+    aliceClient.emit('call:hangup', { callId });
+    await ended;
+    expect((await h.realtimeQuota.snapshot()).committedBytes).toBe(RELAY_CREDENTIAL_BYTES);
+
+    clock.now += 76 * 60 * 1000;
+    expect((await h.realtimeQuota.snapshot()).committedBytes).toBe(0);
+  });
+
+  it('revokes live relay credentials once the measured usage reaches the hard stop', async () => {
+    const turn = fakeTurn();
+    let measured = 0;
+    const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes: () => measured });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const issued = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await issued;
+
+    await h.callService.runMaintenance();
+    expect((await callRow(h, callId)).turnUsername).toBe('turn-user-1');
+
+    measured = HARD_STOP_BYTES;
+    clock.now += 61_000;
+    await beat(aliceClient, callId, true);
+    await h.callService.runMaintenance();
+    const row = await callRow(h, callId);
+    expect(row.turnUsername).toBeNull();
+    expect(row.callerRelaySince).toBeNull();
+  });
+
+  it('records the relay estimate of a call when it ends', async () => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
@@ -779,8 +835,7 @@ describe('TURN credentials', () => {
     await issued;
 
     clock.now += 3_600_000;
-    h.callBudget.invalidate();
-    expect((await h.callBudget.snapshot()).usedBytes).toBe(675_000_000);
+    expect(await relaySeconds(h, callId)).toBe(3600);
 
     await h.callRepository.touchHeartbeat(callId, new Date(clock.now).toISOString());
     const ended = waitForEvent(bobClient, 'call:ended');
@@ -788,8 +843,6 @@ describe('TURN credentials', () => {
     await ended;
 
     expect(await h.callRepository.getUsage(monthKey(clock.now))).toBe(675_000_000);
-    h.callBudget.invalidate();
-    expect((await h.callBudget.snapshot()).usedBytes).toBe(675_000_000);
   });
 
   it('drops relay credentials as soon as a device reports a direct route, so a long direct call costs nothing', async () => {
@@ -816,8 +869,7 @@ describe('TURN credentials', () => {
       await beat(client, first, false);
     }
     expect(turn.revoked).toHaveLength(2);
-    h.callBudget.invalidate();
-    expect((await h.callBudget.snapshot()).usedBytes).toBe(6 * 187_500);
+    expect(await relaySeconds(h, first)).toBe(6);
     const ended = waitForEvent(bobClient, 'call:ended');
     aliceClient.emit('call:hangup', { callId: first });
     await ended;
@@ -845,8 +897,7 @@ describe('TURN credentials', () => {
     await beat(aliceClient, callId, true);
     clock.now += 35 * 60 * 1000;
     await beat(aliceClient, callId, true);
-    h.callBudget.invalidate();
-    expect((await h.callBudget.snapshot()).usedBytes).toBe(35 * 60 * 187_500);
+    expect(await relaySeconds(h, callId)).toBe(35 * 60);
     await beat(aliceClient, callId, false);
     clock.now += 20 * 60 * 1000;
     const reissued = waitForEvent(aliceClient, 'call:ice-servers-result');
@@ -876,8 +927,7 @@ describe('TURN credentials', () => {
     const row = await callRow(h, callId);
     expect(row.turnUsername).toBe('turn-user-1');
     expect(row.callerRelaySince).not.toBeNull();
-    h.callBudget.invalidate();
-    expect((await h.callBudget.snapshot()).usedBytes).toBe(60 * 187_500);
+    expect(await relaySeconds(h, callId)).toBe(60);
   });
 
   it('keeps the window open and the new username when credentials are reissued while a direct route report is revoking the old ones', async () => {
@@ -1451,7 +1501,7 @@ describe('call sync and restart restore', () => {
       h.callRepository,
       h.roomService,
       h.messageService,
-      new CallBudget(h.callRepository, () => clock.now),
+      new CallBudget(h.realtimeQuota, () => clock.now),
       new CallRateLimiter(() => clock.now),
       null,
       { now: () => clock.now },

@@ -305,6 +305,16 @@ export const callUsage = sqliteTable('call_usage', {
   estimatedBytes: integer('estimated_bytes').notNull().default(0),
 });
 
+export const realtimeCommitments = sqliteTable(
+  'realtime_commitments',
+  {
+    id: text('id').primaryKey(),
+    bytes: integer('bytes').notNull(),
+    expiresAt: integer('expires_at').notNull(),
+  },
+  (table) => [index('realtime_commitments_expires_at_idx').on(table.expiresAt)],
+);
+
 export const pushSubscriptions = sqliteTable(
   'push_subscriptions',
   {

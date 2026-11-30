@@ -40,6 +40,8 @@ const envSchema = z.object({
   R2_PUBLIC_BASE_URL: z.string().url(),
   CLOUDFLARE_TURN_KEY_ID: optionalSecret,
   CLOUDFLARE_TURN_API_TOKEN: optionalSecret,
+  CLOUDFLARE_ACCOUNT_ID: z.preprocess((value) => (value === '' ? undefined : value), z.string().regex(/^[0-9a-f]{32}$/i).optional()),
+  CLOUDFLARE_ANALYTICS_API_TOKEN: optionalSecret,
   WEB_PUSH_VAPID_PUBLIC_KEY: optionalSecret,
   WEB_PUSH_VAPID_PRIVATE_KEY: optionalSecret,
   WEB_PUSH_SUBJECT: optionalSecret,
@@ -57,6 +59,9 @@ const envSchema = z.object({
 }).refine((value) => Boolean(value.CLOUDFLARE_TURN_KEY_ID) === Boolean(value.CLOUDFLARE_TURN_API_TOKEN), {
   message: 'CLOUDFLARE_TURN_KEY_ID and CLOUDFLARE_TURN_API_TOKEN must be set together',
   path: ['CLOUDFLARE_TURN_API_TOKEN'],
+}).refine((value) => Boolean(value.CLOUDFLARE_ACCOUNT_ID) === Boolean(value.CLOUDFLARE_ANALYTICS_API_TOKEN), {
+  message: 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN must be set together',
+  path: ['CLOUDFLARE_ANALYTICS_API_TOKEN'],
 }).superRefine((value, ctx) => {
   const issue = validateWebPushEnv(value);
   if (issue) {

@@ -1,16 +1,25 @@
-import type { CallRepository } from './call.repository.js';
-import type { CallDegrade, CallRecord, CallRole } from './call.types.js';
+import type { QuotaLevel, RealtimeQuota } from '../realtime-quota/index.js';
+import { TURN_TTL_SECONDS, type CallDegrade, type CallRecord, type CallRole } from './call.types.js';
 
-export const FREE_TIER_BYTES = 1_000_000_000_000;
 export const BITRATE_CEILING_BYTES_PER_SECOND = 1_500_000 / 8;
-const VIDEO_DEGRADE_RATIO = 0.6;
-const AUDIO_ONLY_RATIO = 0.8;
-const STOP_RELAY_RATIO = 0.95;
+const RELAY_PEAK_BYTES_PER_SECOND = 8_000_000 / 8;
+export const RELAY_CREDENTIAL_BYTES = TURN_TTL_SECONDS * RELAY_PEAK_BYTES_PER_SECOND;
+const ANALYTICS_LAG_MS = 15 * 60_000;
+export const RELAY_COMMITMENT_MS = TURN_TTL_SECONDS * 1000 + ANALYTICS_LAG_MS;
 const SNAPSHOT_TTL_MS = 30_000;
+
+const DEGRADE_BY_LEVEL: Record<QuotaLevel, CallDegrade> = {
+  normal: 'none',
+  'low-video': 'video-360',
+  'audio-only': 'audio-only-relay',
+  'no-new-calls': 'audio-only-relay',
+  exhausted: 'audio-only-relay',
+};
 
 export interface BudgetSnapshot {
   degrade: CallDegrade;
   relayAvailable: boolean;
+  exhausted: boolean;
   usedBytes: number;
 }
 
@@ -22,25 +31,6 @@ export function relaySecondsOf(call: CallRecord, role: CallRole, nowMs: number):
   return Math.max(0, closedMs + openMs) / 1000;
 }
 
-export function callRelayBytes(call: CallRecord, nowMs: number): number {
-  const seconds = relaySecondsOf(call, 'caller', nowMs) + relaySecondsOf(call, 'callee', nowMs);
-  return Math.ceil(seconds * BITRATE_CEILING_BYTES_PER_SECOND);
-}
-
-export function budgetStep(usedBytes: number, tierBytes: number = FREE_TIER_BYTES): Pick<BudgetSnapshot, 'degrade' | 'relayAvailable'> {
-  const ratio = usedBytes / tierBytes;
-  if (ratio >= STOP_RELAY_RATIO) {
-    return { degrade: 'audio-only-relay', relayAvailable: false };
-  }
-  if (ratio >= AUDIO_ONLY_RATIO) {
-    return { degrade: 'audio-only-relay', relayAvailable: true };
-  }
-  if (ratio >= VIDEO_DEGRADE_RATIO) {
-    return { degrade: 'video-360', relayAvailable: true };
-  }
-  return { degrade: 'none', relayAvailable: true };
-}
-
 export function monthKey(timestamp: number): string {
   return new Date(timestamp).toISOString().slice(0, 7);
 }
@@ -49,9 +39,8 @@ export class CallBudget {
   private cached: { snapshot: BudgetSnapshot; at: number } | null = null;
 
   constructor(
-    private readonly repository: CallRepository,
+    private readonly quota: RealtimeQuota,
     private readonly now: () => number = Date.now,
-    private readonly tierBytes: number = FREE_TIER_BYTES,
   ) {}
 
   invalidate(): void {
@@ -64,13 +53,20 @@ export class CallBudget {
       return this.cached.snapshot;
     }
 
-    const stored = await this.repository.getUsage(monthKey(current));
-    const open = await this.repository.findOpen();
-    const live = open.reduce((total, call) => total + callRelayBytes(call, current), 0);
-
-    const usedBytes = stored + live;
-    const snapshot = { ...budgetStep(usedBytes, this.tierBytes), usedBytes };
+    const { level, healthy, usedBytes } = await this.quota.snapshot();
+    const exhausted = level === 'exhausted';
+    const snapshot = { degrade: DEGRADE_BY_LEVEL[level], relayAvailable: healthy && !exhausted, exhausted, usedBytes };
     this.cached = { snapshot, at: current };
     return snapshot;
+  }
+
+  async commitRelay(): Promise<string | null> {
+    const id = await this.quota.commit(RELAY_CREDENTIAL_BYTES, RELAY_COMMITMENT_MS);
+    this.invalidate();
+    return id;
+  }
+
+  releaseRelay(commitmentId: string): Promise<void> {
+    return this.quota.release(commitmentId);
   }
 }

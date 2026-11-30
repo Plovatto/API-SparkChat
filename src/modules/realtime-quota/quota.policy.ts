@@ -1,0 +1,33 @@
+export const FREE_ALLOWANCE_BYTES = 1_000_000_000_000;
+export const HARD_STOP_BYTES = FREE_ALLOWANCE_BYTES * 0.9;
+const NO_NEW_CALLS_BYTES = FREE_ALLOWANCE_BYTES * 0.85;
+const AUDIO_ONLY_BYTES = FREE_ALLOWANCE_BYTES * 0.75;
+const LOW_VIDEO_BYTES = FREE_ALLOWANCE_BYTES * 0.6;
+
+const WINDOW_BEFORE_TODAY_MS = 30 * 86_400_000;
+
+export type QuotaLevel = 'normal' | 'low-video' | 'audio-only' | 'no-new-calls' | 'exhausted';
+
+export function quotaLevel(usedBytes: number): QuotaLevel {
+  if (usedBytes >= HARD_STOP_BYTES) {
+    return 'exhausted';
+  }
+  if (usedBytes >= NO_NEW_CALLS_BYTES) {
+    return 'no-new-calls';
+  }
+  if (usedBytes >= AUDIO_ONLY_BYTES) {
+    return 'audio-only';
+  }
+  if (usedBytes >= LOW_VIDEO_BYTES) {
+    return 'low-video';
+  }
+  return 'normal';
+}
+
+export function dayKey(timestamp: number): string {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
+export function windowStartDay(nowMs: number): string {
+  return dayKey(nowMs - WINDOW_BEFORE_TODAY_MS);
+}

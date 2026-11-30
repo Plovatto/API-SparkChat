@@ -8,6 +8,7 @@ import { AiRouter } from '@/modules/ai/ai.provider.js';
 import { AiService } from '@/modules/ai/ai.service.js';
 import { AiUsageLimiter, AiUsageRepository } from '@/modules/ai/ai.usage-limiter.js';
 import { CallBudget, CallRateLimiter, CallRepository, CallService, type TurnProvider } from '@/modules/calls/index.js';
+import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
 import { PushRateLimiter, PushRepository, PushService, type PushSender } from '@/modules/push/index.js';
 import { MessageRateLimiter, RecordingService, RoomPresenceService, TypingService } from '@/modules/messages/index.js';
 import { RoomActionRateLimiter } from '@/modules/rooms/index.js';
@@ -36,7 +37,7 @@ export interface SocketHarnessOptions {
   socketEventBudgets?: SocketEventBudgets;
   socketConnectionLimits?: SocketConnectionLimits;
   loginRateLimiter?: LoginRateLimiter;
-  calls?: { turnProvider?: TurnProvider; now?: () => number; enabled?: boolean; tierBytes?: number };
+  calls?: { turnProvider?: TurnProvider; now?: () => number; enabled?: boolean; measuredBytes?: () => number };
   push?: { sender?: PushSender; publicKey?: string; limiter?: PushRateLimiter };
   transparency?: boolean;
   scheduledMessages?: NonNullable<Parameters<typeof registerSocketHandlers>[1]['scheduledMessages']>;
@@ -73,7 +74,11 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
   const sessionRevocations = new SessionRevocationNotifier();
   const clock = options.calls?.now ?? Date.now;
   const callRepository = new CallRepository(services.db);
-  const callBudget = new CallBudget(callRepository, clock, options.calls?.tierBytes);
+  const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(services.db), {
+    now: clock,
+    meter: { measuredBytes: () => Promise.resolve(options.calls?.measuredBytes?.() ?? 0) },
+  });
+  const callBudget = new CallBudget(realtimeQuota, clock);
   const pushRepository = new PushRepository(services.db);
   const pushService = new PushService({
     publicKey: options.push?.sender ? (options.push.publicKey ?? TEST_PUSH_PUBLIC_KEY) : null,
@@ -166,7 +171,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     });
   }
 
-  return { ...services, transparency, io, port, callService, callRepository, pushService, pushRepository, callBudget, sessionRevocations, typingService, recordingService, presenceService, connect, connectAs, createAccount, resume, establishRoomKey, close };
+  return { ...services, transparency, io, port, callService, callRepository, realtimeQuota, pushService, pushRepository, callBudget, sessionRevocations, typingService, recordingService, presenceService, connect, connectAs, createAccount, resume, establishRoomKey, close };
 }
 
 export function waitForEvent<T = unknown>(

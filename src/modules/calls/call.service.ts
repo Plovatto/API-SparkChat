@@ -30,7 +30,7 @@ import {
   type IceServer,
 } from './call.types.js';
 import { SignalQueue } from './call.signal-queue.js';
-import { STUN_ONLY_SERVERS, type TurnProvider } from './turn-credentials.js';
+import { STUN_ONLY_SERVERS, type TurnCredential, type TurnProvider } from './turn-credentials.js';
 
 const SWEEP_INTERVAL_MS = 2000;
 const REVOKE_SWEEP_BATCH = 50;
@@ -202,6 +202,7 @@ export class CallService {
     this.expirePendingTransfers();
     await this.sweepOpenCalls();
     await this.sweepCredentials();
+    await this.enforceQuota();
     this.limiter.purge();
   }
 
@@ -706,24 +707,12 @@ export class CallService {
       return stunOnly();
     }
 
-    let credential;
-    try {
-      credential = await provider.generate(TURN_TTL_SECONDS);
-    } catch (err) {
-      logger.warn({ err: describeError(err), callId: call.id }, 'TURN credential issuance failed');
+    const credential = await this.issueCredential(provider, call, role);
+    if (!credential) {
       if (input.protectIp) {
         throw AppError.of('call.relayUnavailable');
       }
       return stunOnly();
-    }
-
-    const previous = splitUsernames(role === 'caller' ? call.turnUsername : call.calleeTurnUsername);
-    const stillPending = previous.length > 0 ? await this.revokeUsernames(provider, previous) : [];
-    const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...stillPending].join(','), this.nowIso());
-    this.budget.invalidate();
-    if (!recorded) {
-      await provider.revoke(credential.username).catch(() => undefined);
-      throw AppError.of('call.invalidState');
     }
 
     return {
@@ -862,6 +851,41 @@ export class CallService {
       ]);
       await joinUserSocketsToRoom(this.io, userId, room.id);
       emitToUser(this.io, userId).emit('room:new', { room: summary, messages: await this.messageService.toViews(page) });
+    }
+  }
+
+  private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole): Promise<TurnCredential | null> {
+    const commitmentId = await this.budget.commitRelay();
+    if (!commitmentId) {
+      return null;
+    }
+    let credential;
+    try {
+      credential = await provider.generate(TURN_TTL_SECONDS);
+    } catch (err) {
+      await this.budget.releaseRelay(commitmentId);
+      logger.warn({ err: describeError(err), callId: call.id }, 'TURN credential issuance failed');
+      return null;
+    }
+
+    const previous = splitUsernames(role === 'caller' ? call.turnUsername : call.calleeTurnUsername);
+    const stillPending = previous.length > 0 ? await this.revokeUsernames(provider, previous) : [];
+    const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...stillPending].join(','), this.nowIso());
+    this.budget.invalidate();
+    if (!recorded) {
+      await provider.revoke(credential.username).catch(() => undefined);
+      throw AppError.of('call.invalidState');
+    }
+    return credential;
+  }
+
+  async enforceQuota(): Promise<void> {
+    if (!(await this.budget.snapshot()).exhausted) {
+      return;
+    }
+    for (const call of await this.repository.findOpen()) {
+      await this.dropRelayCredentials(call, 'caller');
+      await this.dropRelayCredentials(call, 'callee');
     }
   }
 
