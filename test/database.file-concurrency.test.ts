@@ -1,15 +1,34 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sql } from 'drizzle-orm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { buildRoomService } from './support/build-room-service.js';
+import { createTestDb } from './support/create-test-db.js';
 import { fakeEnvelope, fakeField, fakeInvite, fakeName, fakeRoster, newKeyId } from './support/room-keys.js';
 import { TEST_V2_SIGNUP } from './support/test-constants.js';
 
+const DATABASE_FILE = 'chat.db';
+
+let templateDir: string | null = null;
 let workDir: string | null = null;
+
+const databaseUrl = (directory: string) => pathToFileURL(path.join(directory, DATABASE_FILE)).href;
+
+beforeAll(async () => {
+  templateDir = await mkdtemp(path.join(tmpdir(), 'sparkchat-db-template-'));
+  const template = await createTestDb(databaseUrl(templateDir));
+  template.$client.close();
+});
+
+afterAll(async () => {
+  if (templateDir) {
+    await rm(templateDir, { recursive: true, force: true }).catch(() => undefined);
+    templateDir = null;
+  }
+});
 
 afterEach(async () => {
   if (workDir) {
@@ -20,7 +39,8 @@ afterEach(async () => {
 
 async function fileBackedGroup() {
   workDir = await mkdtemp(path.join(tmpdir(), 'sparkchat-db-'));
-  const services = await buildRoomService(pathToFileURL(path.join(workDir, 'chat.db')).href);
+  await cp(templateDir!, workDir, { recursive: true });
+  const services = await buildRoomService(databaseUrl(workDir));
   const register = async (nickname: string) =>
     (await services.userService.registerAccount({ nickname, avatar: 0, password: 'correct-horse-battery-staple-0123456789abcd', ...TEST_V2_SIGNUP })).user;
   const alice = await register('Alice');
