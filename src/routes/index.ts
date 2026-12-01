@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { createCallRouter, type CallDeclineHandler } from '../modules/calls/call.routes.js';
 import { createGifRouter, type GifProvider } from '../modules/gifs/index.js';
 import { createAvatarRouter } from '../modules/avatars/index.js';
+import { createGroupCallRouter, type GroupCallMediaRoutes } from '../modules/group-calls/index.js';
 import { createLinkPreviewRouter, type LinkPreviewService } from '../modules/link-preview/index.js';
 import { createMessageRouter } from '../modules/messages/index.js';
 import { createUserRouter, type LoginRateLimiter, type SessionRevocationNotifier, type UserService } from '../modules/users/index.js';
@@ -19,6 +20,7 @@ export interface ApiRouterDeps {
   uploadRegistry: UploadRegistry;
   gifProvider?: GifProvider | null;
   callDecline?: CallDeclineHandler;
+  groupCallMedia?: GroupCallMediaRoutes;
 }
 
 export function createApiRouter(deps: ApiRouterDeps): Router {
@@ -31,6 +33,9 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
   router.use('/gifs', createGifRouter(deps.userService, deps.gifProvider ?? null));
   if (deps.callDecline) {
     router.use('/calls', createCallRouter(deps.callDecline));
+  }
+  if (deps.groupCallMedia) {
+    router.use('/group-calls', createGroupCallRouter(deps.userService, deps.groupCallMedia));
   }
 
   return router;

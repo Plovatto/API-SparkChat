@@ -2,6 +2,7 @@ import type { Server, Socket } from 'socket.io';
 import type { Locale } from '../lib/locale.js';
 import type { AvatarClientToServerEvents, AvatarServerToClientEvents } from '../modules/avatars/index.js';
 import type { CallClientToServerEvents, CallServerToClientEvents } from '../modules/calls/index.js';
+import type { GroupCallClientToServerEvents, GroupCallServerToClientEvents } from '../modules/group-calls/index.js';
 import type { MessageClientToServerEvents, MessageServerToClientEvents } from '../modules/messages/index.js';
 import type { PushClientToServerEvents, PushServerToClientEvents } from '../modules/push/index.js';
 import type { TransparencyClientToServerEvents, TransparencyServerToClientEvents } from '../modules/transparency/index.js';
@@ -12,6 +13,7 @@ export type ServerToClientEvents = UserServerToClientEvents &
   RoomServerToClientEvents &
   MessageServerToClientEvents &
   CallServerToClientEvents &
+  GroupCallServerToClientEvents &
   PushServerToClientEvents &
   AvatarServerToClientEvents &
   TransparencyServerToClientEvents;
@@ -20,6 +22,7 @@ export type ClientToServerEvents = UserClientToServerEvents &
   RoomClientToServerEvents &
   MessageClientToServerEvents &
   CallClientToServerEvents &
+  GroupCallClientToServerEvents &
   PushClientToServerEvents &
   AvatarClientToServerEvents &
   TransparencyClientToServerEvents;

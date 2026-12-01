@@ -1,0 +1,1 @@
+CREATE INDEX `group_call_sfu_sessions_close_requested_idx` ON `group_call_sfu_sessions` (`close_requested_at`) WHERE "group_call_sfu_sessions"."closed_at" IS NULL;

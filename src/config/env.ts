@@ -5,9 +5,16 @@ import { validateWebPushEnv } from './web-push-env.js';
 
 const optionalSecret = z.preprocess((value) => (value === '' ? undefined : value), z.string().min(1).optional());
 
+const optionalHeaderToken = z.preprocess((value) => (value === '' ? undefined : value), z.string().regex(/^[\x21-\x7E]+$/).optional());
+
 const booleanFlag = z.preprocess(
   (value) => (typeof value === 'string' ? ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase()) : value),
   z.boolean().default(false),
+);
+
+const optionalCloudflareId = z.preprocess(
+  (value) => (value === '' ? undefined : value),
+  z.string().regex(/^[0-9a-f]{32}$/i).optional(),
 );
 
 const envSchema = z.object({
@@ -40,8 +47,11 @@ const envSchema = z.object({
   R2_PUBLIC_BASE_URL: z.string().url(),
   CLOUDFLARE_TURN_KEY_ID: optionalSecret,
   CLOUDFLARE_TURN_API_TOKEN: optionalSecret,
-  CLOUDFLARE_ACCOUNT_ID: z.preprocess((value) => (value === '' ? undefined : value), z.string().regex(/^[0-9a-f]{32}$/i).optional()),
+  CLOUDFLARE_ACCOUNT_ID: optionalCloudflareId,
   CLOUDFLARE_ANALYTICS_API_TOKEN: optionalSecret,
+  GROUP_CALLS_ENABLED: booleanFlag,
+  CLOUDFLARE_SFU_APP_ID: optionalCloudflareId,
+  CLOUDFLARE_SFU_APP_SECRET: optionalHeaderToken,
   WEB_PUSH_VAPID_PUBLIC_KEY: optionalSecret,
   WEB_PUSH_VAPID_PRIVATE_KEY: optionalSecret,
   WEB_PUSH_SUBJECT: optionalSecret,
@@ -62,6 +72,9 @@ const envSchema = z.object({
 }).refine((value) => Boolean(value.CLOUDFLARE_ACCOUNT_ID) === Boolean(value.CLOUDFLARE_ANALYTICS_API_TOKEN), {
   message: 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN must be set together',
   path: ['CLOUDFLARE_ANALYTICS_API_TOKEN'],
+}).refine((value) => Boolean(value.CLOUDFLARE_SFU_APP_ID) === Boolean(value.CLOUDFLARE_SFU_APP_SECRET), {
+  message: 'CLOUDFLARE_SFU_APP_ID and CLOUDFLARE_SFU_APP_SECRET must be set together',
+  path: ['CLOUDFLARE_SFU_APP_SECRET'],
 }).superRefine((value, ctx) => {
   const issue = validateWebPushEnv(value);
   if (issue) {

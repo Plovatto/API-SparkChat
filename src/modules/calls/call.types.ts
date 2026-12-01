@@ -6,7 +6,7 @@ export type CallEndReason = 'completed' | 'missed' | 'declined' | 'cancelled' | 
 
 export type CallRole = 'caller' | 'callee';
 
-export type CallDegrade = 'none' | 'video-360' | 'audio-only-relay';
+export type CallDegrade = 'none' | 'video-360';
 
 export const RING_TIMEOUT_MS = 45_000;
 export const HEARTBEAT_TIMEOUT_MS = 180_000;
@@ -41,6 +41,13 @@ export interface CallRecord {
   calleeRelayMs: number;
   callerRelaySince: string | null;
   calleeRelaySince: string | null;
+}
+
+export interface GroupCallBridge {
+  enabled(): boolean;
+  isInCall(userId: string): Promise<boolean>;
+  relaySecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number>;
+  onCallEnded?(call: CallRecord): void;
 }
 
 export interface IceServer {

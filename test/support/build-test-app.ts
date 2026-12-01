@@ -1,5 +1,6 @@
 import { createApp } from '@/app.js';
 import type { GifProvider } from '@/modules/gifs/index.js';
+import type { GroupCallMediaRoutes } from '@/modules/group-calls/index.js';
 import { LinkPreviewRepository, LinkPreviewService, type LinkPreviewFetcher } from '@/modules/link-preview/index.js';
 import {
   LoginRateLimiter,
@@ -28,6 +29,7 @@ export async function buildTestApp(
     storageQuota?: StorageQuota;
     gifProvider?: GifProvider | null;
     signatureMode?: SessionSignatureMode;
+    groupCallMedia?: (db: Awaited<ReturnType<typeof createTestDb>>) => GroupCallMediaRoutes;
   } = {},
 ) {
   const db = await createTestDb();
@@ -60,6 +62,7 @@ export async function buildTestApp(
     storageQuota,
     uploadRegistry,
     gifProvider: options.gifProvider ?? null,
+    ...(options.groupCallMedia ? { groupCallMedia: options.groupCallMedia(db) } : {}),
   });
 
   return {

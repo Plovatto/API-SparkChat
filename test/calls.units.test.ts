@@ -1,10 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { relaySecondsOf } from '@/modules/calls/call-budget.js';
+import {
+  CallBudget,
+  DAILY_MEDIA_SECONDS_PER_USER,
+  exceedsUserLimits,
+  MONTHLY_MEDIA_SECONDS_PER_USER,
+  relaySecondsOf,
+  userLimitWindows,
+} from '@/modules/calls/call-budget.js';
 import { CallRateLimiter } from '@/modules/calls/call.rate-limiter.js';
 import { transition, type CallEvent } from '@/modules/calls/call.state.js';
 import { MAX_CALL_DURATION_MS, TURN_TTL_SECONDS } from '@/modules/calls/call.types.js';
 import type { CallRecord, CallState } from '@/modules/calls/call.types.js';
 import { createCloudflareTurnProvider, stripPort53 } from '@/modules/calls/turn-credentials.js';
+import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
+import { createTestDb } from './support/create-test-db.js';
+import { measuring } from './support/usage-meter.js';
 
 describe('call state transitions', () => {
   const events: CallEvent[] = [
@@ -209,6 +219,42 @@ describe('relay seconds per participant', () => {
   it('never goes negative when the window starts after the end', () => {
     const call = { ...base, endedAt: '2026-11-20T10:00:00.000Z', callerRelaySince: '2026-11-20T11:00:00.000Z' };
     expect(relaySecondsOf(call, 'caller', threeHoursLater)).toBe(0);
+  });
+});
+
+describe('call budget snapshot', () => {
+  it('exposes level and health', async () => {
+    const quota = new RealtimeQuota(new RealtimeCommitmentRepository(await createTestDb()), { meter: measuring(610_000_000_000) });
+    expect(await new CallBudget(quota).snapshot()).toMatchObject({ level: 'low-video', healthy: true, degrade: 'video-360' });
+  });
+
+  it('reports a missing meter as unhealthy and keeps the relay unavailable', async () => {
+    const quota = new RealtimeQuota(new RealtimeCommitmentRepository(await createTestDb()));
+    expect(await new CallBudget(quota).snapshot()).toMatchObject({ level: 'normal', healthy: false, relayAvailable: false });
+  });
+});
+
+describe('per user media limits', () => {
+  it('allows 20 hours a month and 6 hours a day', () => {
+    expect(MONTHLY_MEDIA_SECONDS_PER_USER).toBe(20 * 3600);
+    expect(DAILY_MEDIA_SECONDS_PER_USER).toBe(6 * 3600);
+  });
+
+  it('opens the calendar month window and the last 24 hours', () => {
+    expect(userLimitWindows(Date.parse('2026-11-01T03:00:00.000Z'))).toEqual({
+      monthStartIso: '2026-11-01T00:00:00.000Z',
+      dayStartIso: '2026-10-31T03:00:00.000Z',
+      nowIso: '2026-11-01T03:00:00.000Z',
+    });
+  });
+
+  it.each([
+    [0, 0, false],
+    [20 * 3600 - 1, 6 * 3600 - 1, false],
+    [20 * 3600, 0, true],
+    [0, 6 * 3600, true],
+  ])('with %i seconds in the month and %i in the day is %s', (monthSeconds, daySeconds, exceeded) => {
+    expect(exceedsUserLimits(monthSeconds, daySeconds)).toBe(exceeded);
   });
 });
 

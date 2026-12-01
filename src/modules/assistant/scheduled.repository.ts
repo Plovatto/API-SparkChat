@@ -1,6 +1,7 @@
 import { and, asc, eq, isNull, lt, lte, sql } from 'drizzle-orm';
 import { scheduledMessages } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
+import { isUniqueViolation } from '../../database/unique-violation.js';
 
 export interface ScheduledRow {
   id: string;
@@ -20,16 +21,6 @@ export interface ScheduledRow {
 }
 
 export type InsertOutcome = 'inserted' | 'limit' | 'duplicate';
-
-function isUniqueViolation(error: unknown): boolean {
-  for (let current = error, depth = 0; current instanceof Error && depth < 5; depth += 1) {
-    if (/UNIQUE constraint failed/i.test(current.message)) {
-      return true;
-    }
-    current = current.cause;
-  }
-  return false;
-}
 
 export class ScheduledRepository {
   constructor(private readonly db: Database) {}

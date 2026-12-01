@@ -12,26 +12,27 @@ export interface CallSocketDeps {
   callService: CallService;
 }
 
-const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
-const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
-const kindSchema = z.enum(['voice', 'video']);
-const degradeSchema = z.enum(['none', 'video-360', 'audio-only-relay']);
+export const callIdSchema = z.string().regex(CALL_ID_PATTERN).openapi({ description: '16 bytes aleatórios em base64url sem preenchimento' });
+export const envelopeSchema = z.string().min(1).max(MAX_ENVELOPE_LENGTH).openapi({ description: 'Texto opaco para o servidor; no máximo 16 KB' });
+export const kindSchema = z.enum(['voice', 'video']);
+const degradeSchema = z.enum(['none', 'video-360']);
 const endReasonSchema = z.enum(['completed', 'missed', 'declined', 'cancelled', 'busy', 'failed', 'connection-lost']);
-const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
+export const iceServerSchema = z.object({ urls: z.array(z.string()), username: z.string().optional(), credential: z.string().optional() });
 
-const deviceSchema = z
+export const deviceSchema = z
   .string()
   .regex(/^[A-Za-z0-9_-]{16,64}$/)
   .openapi({ description: 'Token aleatório da aba, guardado só nela. Uma aba que volta num socket novo (troca de rede ou recarga) com o mesmo token é reconhecida como o mesmo aparelho' });
 const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().trim().min(1), kind: kindSchema, envelope: envelopeSchema, device: deviceSchema.optional() });
 const acceptPayloadSchema = z.object({ callId: callIdSchema, envelope: envelopeSchema, device: deviceSchema.optional() });
 const callIdPayloadSchema = z.object({ callId: callIdSchema });
-const mediaStateSchema = z
+export const mediaStateSchema = z
   .object({ muted: z.boolean(), camera: z.boolean() })
   .openapi({ description: 'Estado do microfone e da câmera deste aparelho. O servidor só repassa aos outros aparelhos da mesma conta, para que uma troca de aparelho mantenha o mesmo estado' });
-const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional() });
+const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional(), groups: z.literal(true).optional().openapi({ description: 'Enviado só por clientes que sabem virar uma chamada em grupo. Sem ele, este aparelho não pode ser levado para uma chamada em grupo e um convite a partir desta chamada é recusado' }) });
 const hangupPayloadSchema = z.object({ callId: callIdSchema, force: z.boolean().optional() });
-const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
+export const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
+export const relayedSignalSchema = z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema });
 const syncPayloadSchema = z
   .object({
     callId: callIdSchema.nullable().optional().openapi({ description: 'Chamada em que este aparelho está agora (null se nenhuma). Só um aparelho que informa esta chamada assume o vínculo dela no sync; sem o campo, vale o comportamento antigo' }),
@@ -73,7 +74,12 @@ registerServerEvents(
     'call:transfer-failed',
   ],
   {
-    'call:config': z.object({ enabled: z.boolean(), relayAvailable: z.boolean(), degrade: degradeSchema }),
+    'call:config': z.object({
+      enabled: z.boolean(),
+      relayAvailable: z.boolean(),
+      degrade: degradeSchema,
+      groups: z.literal(true).optional().openapi({ description: 'Presente só quando as chamadas em grupo estão ligadas neste servidor' }),
+    }),
     'call:incoming': z.object({
       callId: callIdSchema,
       roomId: z.string(),
@@ -85,7 +91,7 @@ registerServerEvents(
     'call:accepted': z.object({ callId: callIdSchema, envelope: envelopeSchema, deviceId: z.string() }),
     'call:answered-elsewhere': callIdPayloadSchema,
     'call:declined-elsewhere': callIdPayloadSchema,
-    'call:signal': z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema }),
+    'call:signal': relayedSignalSchema,
     'call:ended': z.object({ callId: callIdSchema, reason: endReasonSchema, endedAt: z.string() }),
     'call:state': z
       .object({
@@ -127,7 +133,7 @@ function actorOf(socket: AppSocket): CallActor | null {
 
 const MAX_QUEUED_EVENTS = 64;
 
-function createSequentialHandler(socket: AppSocket) {
+export function createSequentialHandler(socket: AppSocket) {
   let tail: Promise<void> = Promise.resolve();
   let queued = 0;
 
@@ -204,7 +210,7 @@ export function registerCallSocketHandlers(socket: AppSocket, deps: CallSocketDe
     handle('call:heartbeat', (actor) => {
       const input = heartbeatPayloadSchema.parse(payload);
       callService.noteDevice(actor, input.device);
-      return callService.heartbeat(actor, input.callId, input.relayed, input.media);
+      return callService.heartbeat(actor, input.callId, input.relayed, input.media, input.groups);
     });
   });
 

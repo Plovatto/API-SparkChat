@@ -14,6 +14,14 @@ import {
   createCloudflareTurnProvider,
 } from './modules/calls/index.js';
 import { createCloudflareUsageMeter, RealtimeCommitmentRepository, RealtimeQuota } from './modules/realtime-quota/index.js';
+import {
+  createCloudflareSfuProvider,
+  createGroupCallBridge,
+  GroupCallMedia,
+  GroupCallRepository,
+  GroupCallService,
+  SfuLeases,
+} from './modules/group-calls/index.js';
 import { AvatarRepository, AvatarService } from './modules/avatars/index.js';
 import { createGifProvider } from './modules/gifs/index.js';
 import { AiService, AiUsageLimiter, AiUsageRepository, createGeminiRouter, currentUsageDate, ensureAssistantUser, loadAssistantIdentity } from './modules/ai/index.js';
@@ -203,6 +211,38 @@ const aiService = new AiService(
 
 const gifProvider = createGifProvider({ nodeEnv: env.NODE_ENV, provider: env.GIF_PROVIDER, klipyApiKey: env.KLIPY_API_KEY });
 
+const callRepository = new CallRepository(db);
+const turnProvider =
+  env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN
+    ? createCloudflareTurnProvider({ keyId: env.CLOUDFLARE_TURN_KEY_ID, apiToken: env.CLOUDFLARE_TURN_API_TOKEN })
+    : null;
+const usageMeter =
+  env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_ANALYTICS_API_TOKEN
+    ? createCloudflareUsageMeter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN })
+    : undefined;
+if (turnProvider && !usageMeter) {
+  logger.warn('TURN relay disabled: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN are required to guard the free tier');
+}
+const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(db), { meter: usageMeter });
+const callBudget = new CallBudget(realtimeQuota);
+const callRateLimiter = new CallRateLimiter();
+const groupCallRepository = new GroupCallRepository(db);
+const sfuProvider =
+  env.CLOUDFLARE_SFU_APP_ID && env.CLOUDFLARE_SFU_APP_SECRET
+    ? createCloudflareSfuProvider({ appId: env.CLOUDFLARE_SFU_APP_ID, appSecret: env.CLOUDFLARE_SFU_APP_SECRET })
+    : null;
+const groupCallMedia = sfuProvider
+  ? new GroupCallMedia(groupCallRepository, sfuProvider, new SfuLeases(realtimeQuota, callBudget, groupCallRepository), callBudget)
+  : null;
+const groupCallsEnabled = env.GROUP_CALLS_ENABLED && groupCallMedia !== null && usageMeter !== undefined;
+if (env.GROUP_CALLS_ENABLED && !groupCallsEnabled) {
+  const missing = [
+    ...(sfuProvider ? [] : ['CLOUDFLARE_SFU_APP_ID and CLOUDFLARE_SFU_APP_SECRET']),
+    ...(usageMeter ? [] : ['CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN']),
+  ];
+  logger.warn(`Group calls disabled: ${missing.join(', ')} are required to guard the free tier`);
+}
+
 const app = createApp({
   userService,
   loginRateLimiter,
@@ -213,6 +253,7 @@ const app = createApp({
   uploadRegistry,
   gifProvider,
   callDecline: (input) => callService.declineWithToken(input),
+  ...(groupCallsEnabled && groupCallMedia ? { groupCallMedia } : {}),
 });
 const httpServer = createServer(app);
 
@@ -254,19 +295,6 @@ const transparency = await setupTransparency(
 );
 const transparencyService = transparency?.service ?? null;
 
-const callRepository = new CallRepository(db);
-const turnProvider =
-  env.CLOUDFLARE_TURN_KEY_ID && env.CLOUDFLARE_TURN_API_TOKEN
-    ? createCloudflareTurnProvider({ keyId: env.CLOUDFLARE_TURN_KEY_ID, apiToken: env.CLOUDFLARE_TURN_API_TOKEN })
-    : null;
-const usageMeter =
-  env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_ANALYTICS_API_TOKEN
-    ? createCloudflareUsageMeter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, apiToken: env.CLOUDFLARE_ANALYTICS_API_TOKEN })
-    : undefined;
-if (turnProvider && !usageMeter) {
-  logger.warn('TURN relay disabled: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ANALYTICS_API_TOKEN are required to guard the free tier');
-}
-const realtimeQuota = new RealtimeQuota(new RealtimeCommitmentRepository(db), { meter: usageMeter });
 const vapid = webPushVapidConfig(env);
 const pushService = new PushService({
   publicKey: vapid?.publicKey ?? null,
@@ -294,10 +322,27 @@ new AssistantScheduler({
 }).start();
 logger.info(`Web Push: ${pushService.enabled ? 'enabled' : 'disabled (WEB_PUSH_* not set)'}`);
 
-const callService = new CallService(io, callRepository, roomService, messageService, new CallBudget(realtimeQuota), new CallRateLimiter(), turnProvider, {
+const groupCallBridge = createGroupCallBridge(groupCallRepository, groupCallsEnabled);
+const callService = new CallService(io, callRepository, roomService, messageService, callBudget, callRateLimiter, turnProvider, {
+  push: pushService,
+  groups: groupCallBridge,
+});
+const groupCallService = new GroupCallService(io, groupCallRepository, roomService, callService, callBudget, groupCallMedia, callRateLimiter, turnProvider, {
+  enabled: groupCallsEnabled,
   push: pushService,
 });
+groupCallBridge.onCallEnded = (call) => groupCallService.onCallEnded(call);
 callService.startMaintenance();
+const { pendingCloses } = await groupCallService.closeLeftovers();
+if (pendingCloses > 0 && !groupCallMedia) {
+  logger.error({ pendingCloses }, 'SFU sessions left open by group calls: CLOUDFLARE_SFU_APP_ID and CLOUDFLARE_SFU_APP_SECRET are required to close them');
+}
+if (groupCallsEnabled) {
+  groupCallService.startMaintenance();
+} else if (await groupCallService.hasLeftovers()) {
+  groupCallService.startMaintenance({ untilClean: true });
+}
+logger.info(`Group calls: ${groupCallsEnabled ? 'enabled' : 'disabled'}`);
 
 registerSocketHandlers(io, {
   userService,
@@ -314,6 +359,7 @@ registerSocketHandlers(io, {
   aiService,
   scheduledMessages: scheduledService,
   callService,
+  groupCallService,
   pushService,
   avatarService,
   transparencyService,

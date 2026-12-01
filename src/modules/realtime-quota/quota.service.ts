@@ -1,10 +1,11 @@
 import { logger } from '../../config/logger.js';
-import { dayKey, HARD_STOP_BYTES, quotaLevel, windowStartDay, type QuotaLevel } from './quota.policy.js';
+import { dayKey, HARD_STOP_BYTES, quotaLevel, windowStartDay, type CommitmentKind, type QuotaLevel } from './quota.policy.js';
 import type { RealtimeCommitmentRepository } from './quota.repository.js';
 
 const METER_INTERVAL_MS = 60_000;
 const METER_MAX_AGE_MS = 10 * 60_000;
-export const MAX_LIVE_COMMITMENTS_PER_USER = 6;
+export const MAX_LIVE_COMMITMENTS: Record<CommitmentKind, number> = { turn: 6, sfu: 16 };
+export const MAX_LIVE_COMMITMENTS_PER_USER = MAX_LIVE_COMMITMENTS.turn;
 
 export interface UsageMeter {
   measuredBytes(fromDay: string, toDay: string): Promise<number>;
@@ -20,6 +21,10 @@ export interface QuotaSnapshot {
 export interface RealtimeQuotaOptions {
   now?: () => number;
   meter?: UsageMeter | undefined;
+}
+
+function isPositiveSafeInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 export class RealtimeQuota {
@@ -46,9 +51,9 @@ export class RealtimeQuota {
     return { usedBytes, committedBytes, level: quotaLevel(usedBytes), healthy };
   }
 
-  commit(userId: string, bytes: number, ttlMs: number): Promise<string | null> {
+  commit(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind = 'turn'): Promise<string | null> {
     return this.exclusive(async () => {
-      if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+      if (!isPositiveSafeInteger(bytes)) {
         return null;
       }
       const { usedBytes, committedBytes, healthy } = await this.snapshot();
@@ -56,15 +61,31 @@ export class RealtimeQuota {
         return null;
       }
       const current = this.now();
-      if ((await this.repository.liveCount(userId, current)) >= MAX_LIVE_COMMITMENTS_PER_USER) {
+      if ((await this.repository.liveCount(userId, current, kind)) >= MAX_LIVE_COMMITMENTS[kind]) {
         return null;
       }
-      return this.repository.add({ userId, bytes, expiresAt: current + ttlMs }, this.settledBefore(current));
+      return this.insert({ userId, bytes, kind }, current, ttlMs);
+    });
+  }
+
+  record(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind): Promise<string> {
+    return this.exclusive(async () => {
+      if (!isPositiveSafeInteger(bytes)) {
+        throw new Error('Invalid realtime commitment bytes');
+      }
+      if (!isPositiveSafeInteger(ttlMs)) {
+        throw new Error('Invalid realtime commitment ttl');
+      }
+      return this.insert({ userId, bytes, kind }, this.now(), ttlMs);
     });
   }
 
   release(id: string): Promise<void> {
     return this.repository.remove(id);
+  }
+
+  private insert(commitment: { userId: string; bytes: number; kind: CommitmentKind }, current: number, ttlMs: number): Promise<string> {
+    return this.repository.add({ ...commitment, expiresAt: current + ttlMs }, this.settledBefore(current));
   }
 
   private settledBefore(current: number): number {

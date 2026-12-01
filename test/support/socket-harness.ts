@@ -7,7 +7,8 @@ import { buildAssistantIdentity } from '@/modules/ai/ai.identity.js';
 import { AiRouter } from '@/modules/ai/ai.provider.js';
 import { AiService } from '@/modules/ai/ai.service.js';
 import { AiUsageLimiter, AiUsageRepository } from '@/modules/ai/ai.usage-limiter.js';
-import { CallBudget, CallRateLimiter, CallRepository, CallService, type TurnProvider } from '@/modules/calls/index.js';
+import { CallBudget, CallRateLimiter, CallRepository, CallService, type GroupCallBridge, type TurnProvider } from '@/modules/calls/index.js';
+import { createGroupCallBridge, GroupCallRepository, GroupCallService } from '@/modules/group-calls/index.js';
 import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
 import { PushRateLimiter, PushRepository, PushService, type PushSender } from '@/modules/push/index.js';
 import { MessageRateLimiter, RecordingService, RoomPresenceService, TypingService } from '@/modules/messages/index.js';
@@ -20,6 +21,8 @@ import { SOCKET_MAX_HTTP_BUFFER_SIZE, SOCKET_PER_MESSAGE_DEFLATE } from '@/socke
 import type { SocketConnectionLimits } from '@/sockets/connection-limits.js';
 import type { SocketEventBudgets } from '@/sockets/socket-rate-limit.js';
 import { buildRoomService } from './build-room-service.js';
+import { FakeSfu } from './fake-sfu.js';
+import { RecordingGroupCallMedia, RecordingSfuLeases } from './recording-group-call-media.js';
 import { buildTransparency } from './build-transparency.js';
 import { establishFakeGeneration, newKeyId, TEST_KEY_ID } from './room-keys.js';
 import { TEST_V2_SIGNUP } from './test-constants.js';
@@ -37,7 +40,14 @@ export interface SocketHarnessOptions {
   socketEventBudgets?: SocketEventBudgets;
   socketConnectionLimits?: SocketConnectionLimits;
   loginRateLimiter?: LoginRateLimiter;
-  calls?: { turnProvider?: TurnProvider; now?: () => number; enabled?: boolean; measuredBytes?: () => number };
+  calls?: {
+    turnProvider?: TurnProvider;
+    now?: () => number;
+    enabled?: boolean;
+    measuredBytes?: () => number;
+    groups?: (db: Awaited<ReturnType<typeof buildRoomService>>['db']) => GroupCallBridge;
+  };
+  groups?: { enabled: boolean; withoutMedia?: boolean };
   push?: { sender?: PushSender; publicKey?: string; limiter?: PushRateLimiter };
   transparency?: boolean;
   scheduledMessages?: NonNullable<Parameters<typeof registerSocketHandlers>[1]['scheduledMessages']>;
@@ -88,16 +98,43 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     hasVisibleClient: (userId) => hasAttentiveUserSocket(io, userId),
     now: clock,
   });
+  const callRateLimiter = new CallRateLimiter(clock);
+  const groupCallRepository = new GroupCallRepository(services.db);
+  const groupsEnabled = options.groups?.enabled ?? false;
+  const groupSfu = new FakeSfu();
+  const groupMedia = options.groups?.withoutMedia
+    ? null
+    : new RecordingGroupCallMedia(groupCallRepository, groupSfu, new RecordingSfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, { now: clock });
+  const groupBridge = options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupsEnabled);
   const callService = new CallService(
     io,
     callRepository,
     services.roomService,
     services.messageService,
     callBudget,
-    new CallRateLimiter(clock),
+    callRateLimiter,
     options.calls?.turnProvider ?? null,
-    { now: clock, push: pushService, ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }) },
+    {
+      now: clock,
+      push: pushService,
+      ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }),
+      groups: groupBridge,
+    },
   );
+  const groupCallService = new GroupCallService(
+    io,
+    groupCallRepository,
+    services.roomService,
+    callService,
+    callBudget,
+    groupMedia,
+    callRateLimiter,
+    options.calls?.turnProvider ?? null,
+    { enabled: groupsEnabled, now: clock, push: pushService },
+  );
+  if (!options.calls?.groups) {
+    groupBridge.onCallEnded = (call) => groupCallService.onCallEnded(call);
+  }
   const transparency = options.transparency ? buildTransparency(services.db, services.userRepository, services.userService) : null;
   registerSocketHandlers(io, {
     userService: services.userService,
@@ -114,6 +151,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     aiService,
     ...(options.scheduledMessages ? { scheduledMessages: options.scheduledMessages } : {}),
     callService,
+    groupCallService,
     pushService,
     avatarService: services.avatarService,
     transparencyService: transparency?.service ?? null,
@@ -171,7 +209,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     });
   }
 
-  return { ...services, transparency, io, port, callService, callRepository, realtimeQuota, pushService, pushRepository, callBudget, sessionRevocations, typingService, recordingService, presenceService, connect, connectAs, createAccount, resume, establishRoomKey, close };
+  return { ...services, transparency, io, port, callService, callRepository, groupCallService, groupCallRepository, groupMedia, groupSfu, realtimeQuota, pushService, pushRepository, callBudget, sessionRevocations, typingService, recordingService, presenceService, connect, connectAs, createAccount, resume, establishRoomKey, close };
 }
 
 export function waitForEvent<T = unknown>(

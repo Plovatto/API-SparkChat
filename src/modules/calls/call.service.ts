@@ -1,16 +1,19 @@
+import type { SQL } from 'drizzle-orm';
+import type { BatchItem } from 'drizzle-orm/batch';
 import { logger } from '../../config/logger.js';
+import { isUniqueViolation } from '../../database/unique-violation.js';
 import { AppError } from '../../lib/app-error.js';
 import type { AppServer } from '../../sockets/events.js';
-import { emitToUser, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
+import { emitToUser, isUserSocket, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
 import { INITIAL_MESSAGES_LIMIT, systemEvent, type MessageService } from '../messages/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
 import { ASSISTANT_USER_ID } from '../users/index.js';
-import { monthKey, type CallBudget } from './call-budget.js';
+import { exceedsUserLimits, userLimitWindows, type CallBudget } from './call-budget.js';
 import type { CallMediaState, CallServerToClientEvents, CallStatePayload } from './call.events.js';
 import { CallDeclineTokens } from './call-decline-token.js';
 import type { CallRateLimiter } from './call.rate-limiter.js';
 import type { CallRepository } from './call.repository.js';
-import { isLiveState, peerRoleOf, transition, type CallEvent } from './call.state.js';
+import { isLiveState, LIVE_CALL_STATES, peerRoleOf, transition, type CallEvent } from './call.state.js';
 import {
   HEARTBEAT_TIMEOUT_MS,
   PEER_PRESENCE_MS,
@@ -27,17 +30,21 @@ import {
   type CallKind,
   type CallRecord,
   type CallRole,
+  type GroupCallBridge,
   type IceServer,
 } from './call.types.js';
 import { SignalQueue } from './call.signal-queue.js';
-import { STUN_ONLY_SERVERS, type TurnCredential, type TurnProvider } from './turn-credentials.js';
+import {
+  issueCommittedCredential,
+  revokeUsernames,
+  splitUsernames,
+  STUN_ONLY_SERVERS,
+  type TurnCredential,
+  type TurnProvider,
+} from './turn-credentials.js';
 
 const SWEEP_INTERVAL_MS = 2000;
 const REVOKE_SWEEP_BATCH = 50;
-const MONTHLY_RELAY_SECONDS_PER_USER = 20 * 60 * 60;
-const DAILY_RELAY_SECONDS_PER_USER = 6 * 60 * 60;
-const DAY_MS = 24 * 60 * 60 * 1000;
-const SIGNAL_STALE_MS = 15_000;
 const ABANDONED_CALL_MS = 20_000;
 
 export interface CallActor {
@@ -46,7 +53,7 @@ export interface CallActor {
 }
 
 export interface CallPushNotifier {
-  incomingCall(input: { userId: string; callId: string; roomId: string; kind: CallKind; ringExpiresAtMs: number; declineToken?: string }): void;
+  incomingCall(input: { userId: string; callId: string; roomId: string; kind: CallKind; ringExpiresAtMs: number; declineToken?: string; group?: true }): void;
   callEnded(input: { userId: string; callId: string; reason: CallEndReason | 'answered' }): void;
 }
 
@@ -55,6 +62,7 @@ export interface CallServiceOptions {
   now?: () => number;
   push?: CallPushNotifier;
   declineTokens?: CallDeclineTokens;
+  groups?: GroupCallBridge;
 }
 
 export interface IceServersResult {
@@ -69,6 +77,32 @@ export interface CallConfig {
   enabled: boolean;
   relayAvailable: boolean;
   degrade: CallDegrade;
+  groups?: true;
+}
+
+export interface CallHandOver {
+  guard: SQL;
+  statements(call: CallRecord, endedAtIso: string): BatchItem<'sqlite'>[];
+  announce(ended: CallRecord): void;
+}
+
+export interface HandOverParticipant {
+  userId: string;
+  socketId: string | null;
+  device: string | null;
+  authSessionId: string | null;
+  groupCapable: boolean;
+}
+
+export interface HandOverSource {
+  callId: string;
+  kind: CallKind;
+  participants: HandOverParticipant[];
+}
+
+interface GroupCapableSocket {
+  socketId: string;
+  authSessionId: string;
 }
 
 interface SocketBindings {
@@ -97,11 +131,13 @@ export class CallService {
   private readonly signalQueue = new SignalQueue();
   private readonly socketDevices = new Map<string, string>();
   private readonly boundDevices = new Map<string, Partial<Record<CallRole, string>>>();
+  private readonly groupCapable = new Map<string, Partial<Record<CallRole, GroupCapableSocket>>>();
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly graceUntil: number;
   private readonly push: CallPushNotifier | null;
   private readonly declineTokens: CallDeclineTokens;
+  private readonly groups: GroupCallBridge | null;
 
   constructor(
     private readonly io: AppServer,
@@ -118,6 +154,7 @@ export class CallService {
     this.graceUntil = this.now() + RESTART_GRACE_MS;
     this.push = options.push ?? null;
     this.declineTokens = options.declineTokens ?? new CallDeclineTokens({ now: this.now });
+    this.groups = options.groups ?? null;
   }
 
   async getConfig(): Promise<CallConfig> {
@@ -125,7 +162,12 @@ export class CallService {
       return { enabled: false, relayAvailable: false, degrade: 'none' };
     }
     const snapshot = await this.budget.snapshot();
-    return { enabled: true, relayAvailable: this.turnProvider !== null && snapshot.relayAvailable, degrade: snapshot.degrade };
+    return {
+      enabled: true,
+      relayAvailable: this.turnProvider !== null && snapshot.relayAvailable,
+      degrade: snapshot.degrade,
+      ...(this.groups?.enabled() ? { groups: true as const } : {}),
+    };
   }
 
   startMaintenance(): () => void {
@@ -211,7 +253,7 @@ export class CallService {
     assertEnvelopeSize(input.envelope);
 
     const room = await this.roomService.getRoomById(input.roomId);
-    const calleeId = room ? this.resolveCallee(room, actor.userId) : null;
+    const calleeId = room ? privateCallPeer(this.roomService, room, actor.userId) : null;
     if (!calleeId) {
       throw AppError.of('call.notAllowed');
     }
@@ -238,17 +280,17 @@ export class CallService {
 
     await this.endAbandonedCall(actor.userId);
 
-    if (await this.repository.findOpenForUser(actor.userId)) {
+    if (await this.isBusy(actor.userId)) {
       throw AppError.of('call.alreadyInCall');
     }
 
-    if (await this.repository.findOpenForUser(calleeId)) {
+    if (await this.isBusy(calleeId)) {
       await this.rejectBusy(newCall);
       throw AppError.of('call.peerBusy');
     }
 
     if (!(await this.repository.insertIfBothFree(newCall))) {
-      if (await this.repository.findOpenForUser(actor.userId)) {
+      if (await this.isBusy(actor.userId)) {
         throw AppError.of('call.alreadyInCall');
       }
       await this.rejectBusy(newCall);
@@ -476,7 +518,7 @@ export class CallService {
     const movingRole = peerRoleOf(role);
     this.expirePendingTransfers();
     const pending = this.pendingTransfers.get(call.id);
-    if (!pending || pending.role !== movingRole || !this.socketBelongsTo(pending.socketId, roleUserId(call, movingRole))) {
+    if (!pending || pending.role !== movingRole || !isUserSocket(this.io, pending.socketId, roleUserId(call, movingRole))) {
       this.clearPendingTransfer(call.id);
       throw AppError.of('call.invalidState');
     }
@@ -491,7 +533,7 @@ export class CallService {
     this.io.to(pending.socketId).emit('call:transfer-accepted', { callId: call.id, envelope: input.envelope });
     const oldUsernames = splitUsernames(movingRole === 'caller' ? call.turnUsername : call.calleeTurnUsername);
     if (this.turnProvider && oldUsernames.length > 0) {
-      void this.revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
+      void revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
     }
   }
 
@@ -526,17 +568,13 @@ export class CallService {
     const peerRole = peerRoleOf(role);
     const payload = { callId: call.id, from: actor.userId, envelope: input.envelope };
     const peerSocket = this.boundSocket(call, peerRole);
-    if (peerSocket !== undefined && this.socketBelongsTo(peerSocket, roleUserId(call, peerRole))) {
-      this.io.to(peerSocket).emit('call:signal', payload);
-      if (this.now() - this.lastBeatOf(call, peerRole) >= SIGNAL_STALE_MS) {
-        this.signalQueue.enqueue(call.id, peerRole, payload, this.now());
-      }
-      return;
-    }
-    this.signalQueue.enqueue(call.id, peerRole, payload, this.now());
+    const reachable = peerSocket !== undefined && isUserSocket(this.io, peerSocket, roleUserId(call, peerRole)) ? peerSocket : null;
+    this.signalQueue.deliver(peerRole, payload, { socketId: reachable, lastBeatAt: this.lastBeatOf(call, peerRole), now: this.now() }, (socketId) => {
+      this.io.to(socketId).emit('call:signal', payload);
+    });
   }
 
-  async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState): Promise<void> {
+  async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState, groups?: true): Promise<void> {
     this.requireEnabled();
     const call = await this.requireParticipant(callId, actor.userId);
     if (isLiveState(call.state)) {
@@ -549,6 +587,7 @@ export class CallService {
           throw AppError.of('call.notAllowed');
         }
         await this.takeOver(call, role, actor.socketId);
+        this.noteGroupCapable(call.id, role, actor.socketId, groups);
         if (media) {
           await this.rememberMedia(call, role, actor.socketId, media);
         } else {
@@ -557,6 +596,7 @@ export class CallService {
         return;
       }
       this.markBeat(call.id, role);
+      this.noteGroupCapable(call.id, role, actor.socketId, groups);
       this.signalQueue.drop(call.id, role);
       await this.rememberMedia(call, role, actor.socketId, media);
       await this.repository.touchHeartbeat(callId, this.nowIso());
@@ -564,6 +604,65 @@ export class CallService {
         await this.dropRelayCredentials(call, role);
       }
     }
+  }
+
+  private noteGroupCapable(callId: string, role: CallRole, socketId: string, groups: true | undefined): void {
+    const sockets = this.groupCapable.get(callId) ?? {};
+    const authSessionId = this.io.sockets.sockets.get(socketId)?.data.sessionId;
+    if (groups && authSessionId) {
+      sockets[role] = { socketId, authSessionId };
+    } else {
+      delete sockets[role];
+    }
+    this.groupCapable.set(callId, sockets);
+  }
+
+  async handOverSource(callId: string): Promise<HandOverSource | null> {
+    const call = await this.repository.findById(callId);
+    if (!call || !isLiveState(call.state)) {
+      return null;
+    }
+    const participants = (['caller', 'callee'] as const).map((role) => {
+      const socketId = this.boundSocket(call, role) ?? null;
+      const device = this.boundDevices.get(call.id)?.[role] ?? null;
+      const capable = this.groupCapable.get(call.id)?.[role];
+      const current = capable !== undefined && capable.socketId === socketId;
+      return {
+        userId: roleUserId(call, role),
+        socketId,
+        device,
+        authSessionId: current ? capable.authSessionId : null,
+        groupCapable: current && device !== null,
+      };
+    });
+    return { callId: call.id, kind: call.kind, participants };
+  }
+
+  async handOver(callId: string, handOver: CallHandOver): Promise<CallRecord | null> {
+    const call = await this.repository.findById(callId);
+    if (!call || !isLiveState(call.state)) {
+      return null;
+    }
+    const endedAtIso = this.nowIso();
+    let ended: CallRecord | null;
+    try {
+      ended = await this.repository.end(call.id, LIVE_CALL_STATES, 'completed', endedAtIso, {
+        markRevoked: this.turnProvider === null,
+        guard: handOver.guard,
+        extra: handOver.statements(call, endedAtIso),
+      });
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return null;
+      }
+      throw err;
+    }
+    if (!ended) {
+      return null;
+    }
+    handOver.announce(ended);
+    await this.afterEnd(ended, { systemMessage: false });
+    return ended;
   }
 
   private async rememberMedia(call: CallRecord, role: CallRole, socketId: string, media: CallMediaState | undefined): Promise<void> {
@@ -730,20 +829,6 @@ export class CallService {
     }
   }
 
-  private resolveCallee(room: RoomRecord, callerId: string): string | null {
-    if (room.type !== 'private' || room.participants.length !== 2 || !room.participants.includes(callerId)) {
-      return null;
-    }
-    if (room.participants.includes(ASSISTANT_USER_ID)) {
-      return null;
-    }
-    const calleeId = room.participants.find((id) => id !== callerId);
-    if (!calleeId || this.roomService.isBlocked(room, callerId)) {
-      return null;
-    }
-    return calleeId;
-  }
-
   private async requireParticipant(callId: string, userId: string, requiredRole?: CallRole): Promise<CallRecord> {
     const call = await this.repository.findById(callId);
     if (!call) {
@@ -754,6 +839,13 @@ export class CallService {
       throw AppError.of('call.notAllowed');
     }
     return call;
+  }
+
+  async isBusy(userId: string): Promise<boolean> {
+    if (await this.repository.findOpenForUser(userId)) {
+      return true;
+    }
+    return (await this.groups?.isInCall(userId)) ?? false;
   }
 
   private async rejectBusy(newCall: Parameters<CallRepository['insertEnded']>[0]): Promise<void> {
@@ -790,9 +882,10 @@ export class CallService {
     return null;
   }
 
-  private async afterEnd(call: CallRecord): Promise<void> {
+  private async afterEnd(call: CallRecord, options: { systemMessage?: boolean } = {}): Promise<void> {
     this.bindings.delete(call.id);
     this.boundDevices.delete(call.id);
+    this.groupCapable.delete(call.id);
     this.beats.delete(call.id);
     this.mediaStates.delete(call.id);
     this.connectedAt.delete(call.id);
@@ -807,8 +900,11 @@ export class CallService {
       this.push?.callEnded({ userId: call.calleeId, callId: call.id, reason: payload.reason });
     }
 
+    this.groups?.onCallEnded?.(call);
     this.budget.invalidate();
-    await this.postSystemMessage(call);
+    if (options.systemMessage !== false) {
+      await this.postSystemMessage(call);
+    }
     await this.revokeCredentials(call);
   }
 
@@ -855,26 +951,13 @@ export class CallService {
   }
 
   private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole): Promise<TurnCredential | null> {
-    let commitmentId: string | null = null;
-    let credential;
-    try {
-      commitmentId = await this.budget.commitRelay(roleUserId(call, role));
-      if (!commitmentId) {
-        return null;
-      }
-      credential = await provider.generate(TURN_TTL_SECONDS);
-    } catch (err) {
-      logger.warn({ err: describeError(err), callId: call.id }, 'TURN credential issuance failed');
-      if (commitmentId) {
-        await this.budget.releaseRelay(commitmentId).catch((releaseError: unknown) => {
-          logger.warn({ err: describeError(releaseError), callId: call.id }, 'TURN commitment release failed');
-        });
-      }
+    const credential = await issueCommittedCredential(provider, this.budget, roleUserId(call, role), TURN_TTL_SECONDS);
+    if (!credential) {
       return null;
     }
 
     const previous = splitUsernames(role === 'caller' ? call.turnUsername : call.calleeTurnUsername);
-    const stillPending = previous.length > 0 ? await this.revokeUsernames(provider, previous) : [];
+    const stillPending = previous.length > 0 ? await revokeUsernames(provider, previous) : [];
     const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...stillPending].join(','), this.nowIso());
     this.budget.invalidate();
     if (!recorded) {
@@ -902,37 +985,32 @@ export class CallService {
     if (!provider || stored === null || usernames.length === 0 || since === null) {
       return;
     }
-    const failed = await this.revokeUsernames(provider, usernames);
+    const failed = await revokeUsernames(provider, usernames);
     await this.repository.closeRelayWindow(call.id, role, this.nowIso(), stored, failed.length > 0 ? failed.join(',') : null);
     this.budget.invalidate();
   }
 
-  private async revokeUsernames(provider: TurnProvider, usernames: string[]): Promise<string[]> {
-    const results = await Promise.allSettled(usernames.map((username) => provider.revoke(username)));
-    return usernames.filter((_, index) => results[index]?.status === 'rejected');
+  async userRelayExhausted(userId: string): Promise<boolean> {
+    const { monthStartIso, dayStartIso, nowIso } = userLimitWindows(this.now());
+    const [monthSeconds, daySeconds] = await Promise.all([
+      this.relaySecondsBetween(userId, monthStartIso, nowIso),
+      this.relaySecondsBetween(userId, dayStartIso, nowIso),
+    ]);
+    return exceedsUserLimits(monthSeconds, daySeconds);
   }
 
-  private async userRelayExhausted(userId: string): Promise<boolean> {
-    const current = this.now();
-    const monthStart = `${monthKey(current)}-01T00:00:00.000Z`;
-    const nowIso = new Date(current).toISOString();
-    const dayStart = new Date(current - DAY_MS).toISOString();
-    const [monthSeconds, daySeconds] = await Promise.all([
-      this.repository.relaySecondsForUser(userId, monthStart, nowIso),
-      this.repository.relaySecondsForUser(userId, dayStart, nowIso),
+  private async relaySecondsBetween(userId: string, fromIso: string, toIso: string): Promise<number> {
+    const [direct, group] = await Promise.all([
+      this.repository.relaySecondsForUser(userId, fromIso, toIso),
+      this.groups?.relaySecondsForUser(userId, fromIso, toIso) ?? 0,
     ]);
-    return monthSeconds >= MONTHLY_RELAY_SECONDS_PER_USER || daySeconds >= DAILY_RELAY_SECONDS_PER_USER;
+    return direct + group;
   }
 
   private requireBoundSocket(call: CallRecord, role: CallRole, socketId: string): void {
     if (this.boundSocket(call, role) !== socketId) {
       throw AppError.of('call.notAllowed');
     }
-  }
-
-  private socketBelongsTo(socketId: string, userId: string): boolean {
-    const socket = this.io.sockets.sockets.get(socketId);
-    return socket !== undefined && socket.data.userId === userId;
   }
 
   private bothParticipantsConnected(call: CallRecord): boolean {
@@ -986,7 +1064,7 @@ export class CallService {
       return;
     }
     const provider = this.turnProvider;
-    if (!provider || (await this.revokeUsernames(provider, usernames)).length === 0) {
+    if (!provider || (await revokeUsernames(provider, usernames)).length === 0) {
       await this.repository.markRevoked(call.id, this.nowIso());
     }
   }
@@ -1036,6 +1114,20 @@ export class CallService {
 
 type IncomingCallPayload = Parameters<CallServerToClientEvents['call:incoming']>[0];
 
+export function privateCallPeer(roomService: RoomService, room: RoomRecord, userId: string): string | null {
+  if (room.type !== 'private' || room.participants.length !== 2 || !room.participants.includes(userId)) {
+    return null;
+  }
+  if (room.participants.includes(ASSISTANT_USER_ID)) {
+    return null;
+  }
+  const peerId = room.participants.find((id) => id !== userId);
+  if (!peerId || roomService.isBlocked(room, userId)) {
+    return null;
+  }
+  return peerId;
+}
+
 function roleUserId(call: CallRecord, role: CallRole): string {
   return role === 'caller' ? call.callerId : call.calleeId;
 }
@@ -1044,12 +1136,4 @@ function assertEnvelopeSize(envelope: string): void {
   if (envelope.length > MAX_ENVELOPE_LENGTH) {
     throw AppError.of('call.signalTooLarge');
   }
-}
-
-function splitUsernames(stored: string | null): string[] {
-  return stored ? stored.split(',').filter((name) => name.length > 0) : [];
-}
-
-function describeError(err: unknown): string {
-  return err instanceof Error ? err.message : 'unknown';
 }

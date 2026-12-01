@@ -1,0 +1,227 @@
+import { z } from 'zod';
+import { registerClientEvents, registerServerEvents } from '../../docs/socket-registry.js';
+import type { AppSocket } from '../../sockets/events.js';
+import {
+  callIdSchema,
+  createSequentialHandler,
+  deviceSchema,
+  envelopeSchema,
+  iceServerSchema,
+  kindSchema,
+  mediaStateSchema,
+  relayedSignalSchema,
+  signalPayloadSchema,
+} from '../calls/index.js';
+import type { GroupCallService } from './group-call.service.js';
+import { MAX_GROUP_CALL_PARTICIPANTS, MAX_KEY_ENVELOPE_LENGTH } from './group-call.types.js';
+
+export interface GroupCallSocketDeps {
+  groupCallService: GroupCallService;
+}
+
+const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().trim().min(1), kind: kindSchema, device: deviceSchema });
+const joinPayloadSchema = z.object({ callId: callIdSchema, device: deviceSchema });
+const callIdPayloadSchema = z.object({ callId: callIdSchema });
+const groupMediaStateSchema = mediaStateSchema
+  .extend({ screen: z.boolean().optional().openapi({ description: 'true enquanto este aparelho compartilha a tela. Ausente ou false quando não compartilha' }) })
+  .openapi({ description: 'Estado do microfone, da câmera e do compartilhamento de tela deste aparelho, repassado a todos os participantes em group-call:state' });
+const heartbeatPayloadSchema = z.object({
+  callId: callIdSchema,
+  device: deviceSchema,
+  relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho na conexão direta. false revoga as credenciais TURN dele nesta chamada' }),
+  media: groupMediaStateSchema.optional(),
+});
+const syncPayloadSchema = z.object({ device: deviceSchema.optional() }).optional();
+
+const keyEnvelopeSchema = z
+  .string()
+  .min(1)
+  .max(MAX_KEY_ENVELOPE_LENGTH)
+  .openapi({ description: 'Chave de mídia de quem envia, cifrada para um destinatário; texto opaco para o servidor, no máximo 2 KB' });
+const epochSchema = z.number().int().nonnegative();
+const keysPayloadSchema = z.object({
+  callId: callIdSchema,
+  epoch: epochSchema,
+  envelopes: z
+    .array(z.object({ to: z.string().trim().min(1), envelope: keyEnvelopeSchema }))
+    .min(1)
+    .max(MAX_GROUP_CALL_PARTICIPANTS - 1)
+    .refine((envelopes) => new Set(envelopes.map((entry) => entry.to)).size === envelopes.length),
+});
+const topologyReadyPayloadSchema = z.object({ callId: callIdSchema, topology: z.enum(['direct', 'sfu']) });
+const invitePayloadSchema = z.object({
+  callId: callIdSchema.openapi({ description: 'Chamada em grupo particular em que quem convida está, ou a chamada 1:1 ativa dele' }),
+  inviteeId: z.string().trim().min(1),
+  envelope: envelopeSchema,
+  device: deviceSchema,
+});
+
+const originSchema = z.enum(['room', 'private']);
+const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
+const degradeSchema = z.enum(['none', 'video-low']);
+const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-restart', 'quota-exhausted', 'cancelled']);
+const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
+
+registerClientEvents('group-calls', {
+  'group-call:start': startPayloadSchema,
+  'group-call:join': joinPayloadSchema,
+  'group-call:decline': callIdPayloadSchema,
+  'group-call:leave': callIdPayloadSchema,
+  'group-call:heartbeat': heartbeatPayloadSchema,
+  'group-call:sync': syncPayloadSchema,
+  'group-call:signal': signalPayloadSchema,
+  'group-call:keys': keysPayloadSchema,
+  'group-call:topology-ready': topologyReadyPayloadSchema,
+  'group-call:ice-servers': callIdPayloadSchema,
+  'group-call:invite': invitePayloadSchema,
+  'group-call:candidates': callIdPayloadSchema,
+  'group-call:availability': null,
+});
+
+registerServerEvents(
+  'group-calls',
+  [
+    'group-call:incoming',
+    'group-call:state',
+    'group-call:ended',
+    'group-call:left',
+    'group-call:transferred',
+    'group-call:ring-ended',
+    'group-call:signal',
+    'group-call:keys',
+    'group-call:ice-servers-result',
+    'group-call:candidates-result',
+    'group-call:invite-update',
+    'group-call:upgraded',
+    'group-call:availability',
+  ],
+  {
+    'group-call:incoming': z.object({
+      callId: callIdSchema,
+      origin: originSchema,
+      roomId: z.string().nullable(),
+      kind: kindSchema,
+      invitedBy: z.string(),
+      envelope: z.string().optional(),
+      ringExpiresAt: z.string(),
+    }),
+    'group-call:state': z
+      .object({
+        callId: callIdSchema,
+        origin: originSchema,
+        roomId: z.string().nullable(),
+        kind: kindSchema,
+        topology: topologySchema,
+        epoch: z.number().int(),
+        createdAt: z.string(),
+        degrade: degradeSchema,
+        participants: z.array(
+          z.object({
+            userId: z.string(),
+            joinedAt: z.string(),
+            live: z.boolean().openapi({ description: 'true enquanto o aparelho vinculado a esta participação segue conectado' }),
+            media: groupMediaStateSchema
+              .extend({ screen: z.literal(true).optional().openapi({ description: 'Presente só enquanto este participante compartilha a tela' }) })
+              .optional()
+              .openapi({ description: 'Último estado de microfone, câmera e tela informado no heartbeat. Ausente enquanto ele não informou' }),
+          }),
+        ),
+        resumable: z.literal(true).optional().openapi({ description: 'Presente quando este aparelho retomou a participação que já era dele' }),
+      })
+      .nullable(),
+    'group-call:ended': z.object({ callId: callIdSchema, reason: endReasonSchema, endedAt: z.string() }),
+    'group-call:left': z.object({ callId: callIdSchema, reason: leftReasonSchema }),
+    'group-call:transferred': callIdPayloadSchema,
+    'group-call:ring-ended': callIdPayloadSchema,
+    'group-call:signal': relayedSignalSchema,
+    'group-call:keys': z.object({ callId: callIdSchema, epoch: epochSchema, from: z.string(), envelope: keyEnvelopeSchema }),
+    'group-call:ice-servers-result': z.object({ callId: callIdSchema, iceServers: z.array(iceServerSchema), expiresAt: z.string(), degrade: degradeSchema }),
+    'group-call:candidates-result': z.object({
+      callId: callIdSchema,
+      userIds: z.array(z.string()).openapi({ description: 'Contatos com conversa particular que podem ser convidados agora; quem não pode não aparece' }),
+    }),
+    'group-call:invite-update': z.object({
+      callId: callIdSchema.openapi({ description: 'Id da chamada em grupo; num convite feito a partir de uma chamada 1:1 é o id da chamada em grupo que ainda vai substituí-la' }),
+      inviteeId: z.string(),
+      outcome: z.enum(['ringing', 'accepted', 'declined', 'expired']),
+    }),
+    'group-call:upgraded': z.object({ fromCallId: callIdSchema, callId: callIdSchema }),
+    'group-call:availability': z.object({
+      available: z.boolean().openapi({
+        description:
+          'true quando uma chamada em grupo nova pode começar agora. Resposta a group-call:availability e enviado de novo a todos os sockets autenticados quando muda. false com as chamadas em grupo desligadas',
+      }),
+    }),
+  },
+);
+
+export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCallSocketDeps): void {
+  const { groupCallService } = deps;
+  const handle = createSequentialHandler(socket);
+
+  socket.on('group-call:start', (payload) => {
+    handle('group-call:start', (actor) => groupCallService.start(actor, startPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:join', (payload) => {
+    handle('group-call:join', (actor) => groupCallService.join(actor, joinPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:decline', (payload) => {
+    handle('group-call:decline', (actor) => groupCallService.decline(actor, callIdPayloadSchema.parse(payload).callId));
+  });
+
+  socket.on('group-call:leave', (payload) => {
+    handle('group-call:leave', (actor) => groupCallService.leave(actor, callIdPayloadSchema.parse(payload).callId));
+  });
+
+  socket.on('group-call:heartbeat', (payload) => {
+    handle('group-call:heartbeat', (actor) => {
+      const { callId, device, relayed, media } = heartbeatPayloadSchema.parse(payload);
+      return groupCallService.heartbeat(actor, { callId, device, ...(relayed === undefined ? {} : { relayed }), ...(media ? { media: { ...media, screen: media.screen === true } } : {}) });
+    });
+  });
+
+  socket.on('group-call:sync', (payload) => {
+    handle('group-call:sync', (actor) => {
+      const device = syncPayloadSchema.parse(payload)?.device;
+      return groupCallService.sync(actor, device ? { device } : {});
+    });
+  });
+
+  socket.on('group-call:signal', (payload) => {
+    handle('group-call:signal', (actor) => groupCallService.signal(actor, signalPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:keys', (payload) => {
+    handle('group-call:keys', (actor) => groupCallService.keys(actor, keysPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:topology-ready', (payload) => {
+    handle('group-call:topology-ready', (actor) => groupCallService.topologyReady(actor, topologyReadyPayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:invite', (payload) => {
+    handle('group-call:invite', (actor) => groupCallService.invite(actor, invitePayloadSchema.parse(payload)));
+  });
+
+  socket.on('group-call:candidates', (payload) => {
+    handle('group-call:candidates', async (actor) => {
+      const callId = callIdPayloadSchema.parse(payload).callId;
+      socket.emit('group-call:candidates-result', { callId, userIds: await groupCallService.candidates(actor, callId) });
+    });
+  });
+
+  socket.on('group-call:availability', () => {
+    handle('group-call:availability', async () => {
+      socket.emit('group-call:availability', { available: await groupCallService.availability() });
+    });
+  });
+
+  socket.on('group-call:ice-servers', (payload) => {
+    handle('group-call:ice-servers', async (actor) => {
+      const result = await groupCallService.iceServers(actor, callIdPayloadSchema.parse(payload).callId);
+      socket.emit('group-call:ice-servers-result', result);
+    });
+  });
+}

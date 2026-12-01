@@ -312,8 +312,132 @@ export const realtimeCommitments = sqliteTable(
     userId: text('user_id').notNull(),
     bytes: integer('bytes').notNull(),
     expiresAt: integer('expires_at').notNull(),
+    kind: text('kind').notNull().default('turn'),
   },
   (table) => [index('realtime_commitments_expires_at_idx').on(table.expiresAt)],
+);
+
+export const groupCalls = sqliteTable(
+  'group_calls',
+  {
+    id: text('id').primaryKey(),
+    origin: text('origin').notNull(),
+    roomId: text('room_id'),
+    sourceCallId: text('source_call_id'),
+    kind: text('kind').notNull(),
+    state: text('state').notNull(),
+    topology: text('topology').notNull(),
+    epoch: integer('epoch').notNull().default(0),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    endedAt: text('ended_at'),
+    endReason: text('end_reason'),
+  },
+  (table) => [
+    uniqueIndex('group_calls_room_live_idx')
+      .on(table.roomId)
+      .where(sql`${table.state} != 'ended' AND ${table.roomId} IS NOT NULL`),
+    uniqueIndex('group_calls_source_live_idx')
+      .on(table.sourceCallId)
+      .where(sql`${table.state} != 'ended' AND ${table.sourceCallId} IS NOT NULL`),
+    index('group_calls_state_idx').on(table.state),
+  ],
+);
+
+export const groupCallParticipants = sqliteTable(
+  'group_call_participants',
+  {
+    id: text('id').primaryKey(),
+    callId: text('call_id').notNull(),
+    userId: text('user_id').notNull(),
+    deviceToken: text('device_token').notNull(),
+    authSessionId: text('auth_session_id').notNull(),
+    joinedAt: text('joined_at').notNull(),
+    leftAt: text('left_at'),
+    leaveReason: text('leave_reason'),
+    lastHeartbeatAt: text('last_heartbeat_at').notNull(),
+    leaseExpiresAt: integer('lease_expires_at'),
+    leaseAudio: integer('lease_audio').notNull().default(0),
+    leaseVideo: integer('lease_video').notNull().default(0),
+    leaseCoveredUntil: integer('lease_covered_until'),
+    turnUsername: text('turn_username'),
+    turnRevokedAt: text('turn_revoked_at'),
+    relayMs: integer('relay_ms').notNull().default(0),
+    relaySince: text('relay_since'),
+  },
+  (table) => [
+    uniqueIndex('group_call_participants_user_live_idx')
+      .on(table.userId)
+      .where(sql`${table.leftAt} IS NULL`),
+    index('group_call_participants_call_id_idx').on(table.callId),
+  ],
+);
+
+export const groupCallInvites = sqliteTable(
+  'group_call_invites',
+  {
+    id: text('id').primaryKey(),
+    callId: text('call_id').notNull(),
+    inviterId: text('inviter_id').notNull(),
+    inviteeId: text('invitee_id').notNull(),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    state: text('state').notNull(),
+  },
+  (table) => [
+    uniqueIndex('group_call_invites_call_invitee_ringing_idx')
+      .on(table.callId, table.inviteeId)
+      .where(sql`${table.state} = 'ringing'`),
+    index('group_call_invites_invitee_id_idx').on(table.inviteeId),
+  ],
+);
+
+export const groupCallSfuSessions = sqliteTable(
+  'group_call_sfu_sessions',
+  {
+    id: text('id').primaryKey(),
+    callId: text('call_id').notNull(),
+    participantId: text('participant_id').notNull(),
+    userId: text('user_id').notNull(),
+    createdAt: integer('created_at').notNull(),
+    closeRequestedAt: integer('close_requested_at'),
+    closedAt: integer('closed_at'),
+    overrunUntil: integer('overrun_until'),
+  },
+  (table) => [
+    index('group_call_sfu_sessions_call_id_idx').on(table.callId),
+    index('group_call_sfu_sessions_user_id_idx').on(table.userId),
+    index('group_call_sfu_sessions_close_requested_idx')
+      .on(table.closeRequestedAt)
+      .where(sql`${table.closedAt} IS NULL`),
+  ],
+);
+
+export const groupCallTracks = sqliteTable(
+  'group_call_tracks',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id').notNull(),
+    callId: text('call_id').notNull(),
+    direction: text('direction').notNull(),
+    kind: text('kind').notNull(),
+    mid: text('mid').notNull(),
+    trackName: text('track_name').notNull(),
+    sourceTrackId: text('source_track_id'),
+    rid: text('rid'),
+    createdAt: integer('created_at').notNull(),
+    closeRequestedAt: integer('close_requested_at'),
+    closedAt: integer('closed_at'),
+  },
+  (table) => [
+    uniqueIndex('group_call_tracks_session_mid_open_idx')
+      .on(table.sessionId, table.mid)
+      .where(sql`${table.closedAt} IS NULL`),
+    index('group_call_tracks_source_track_id_idx').on(table.sourceTrackId),
+    index('group_call_tracks_close_requested_idx')
+      .on(table.closeRequestedAt)
+      .where(sql`${table.closedAt} IS NULL`),
+  ],
 );
 
 export const pushSubscriptions = sqliteTable(

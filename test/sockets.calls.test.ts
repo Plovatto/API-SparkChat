@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
-import { CallBudget, CallRateLimiter, CallService } from '@/modules/calls/index.js';
-import type { TurnCredential, TurnProvider } from '@/modules/calls/turn-credentials.js';
+import { CallBudget, CallRateLimiter, CallService, type GroupCallBridge } from '@/modules/calls/index.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
+import { fakeTurn, type FakeTurn } from './support/fake-turn.js';
 import { collectEvents, settle, startSocketHarness, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
@@ -35,54 +35,11 @@ function newCallId(): string {
   return randomBytes(16).toString('base64url');
 }
 
-interface FakeTurn extends TurnProvider {
-  failGenerate: boolean;
-  failRevoke: boolean;
-  holdNextRevoke: Promise<void> | null;
-  generated: number;
-  revoked: string[];
-  generateSpy: ReturnType<typeof vi.fn<(ttlSeconds: number) => void>>;
-}
-
-function fakeTurn(): FakeTurn {
-  const turn: FakeTurn = {
-    failGenerate: false,
-    failRevoke: false,
-    holdNextRevoke: null,
-    generated: 0,
-    revoked: [],
-    generateSpy: vi.fn<(ttlSeconds: number) => void>(),
-    generate(ttlSeconds: number): Promise<TurnCredential> {
-      turn.generateSpy(ttlSeconds);
-      if (turn.failGenerate) {
-        return Promise.reject(new Error('cloudflare down'));
-      }
-      turn.generated += 1;
-      const username = `turn-user-${turn.generated}`;
-      return Promise.resolve({
-        username,
-        iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }, { urls: ['turn:turn.cloudflare.com:3478'], username, credential: `secret-${turn.generated}` }],
-      });
-    },
-    async revoke(username: string): Promise<void> {
-      const hold = turn.holdNextRevoke;
-      turn.holdNextRevoke = null;
-      if (hold) {
-        await hold;
-      }
-      if (turn.failRevoke) {
-        throw new Error('cloudflare down');
-      }
-      turn.revoked.push(username);
-    },
-  };
-  return turn;
-}
-
-async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number } = {}) {
+async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge } = {}) {
   clock.now = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const { groups } = options;
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}) },
+    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}), ...(groups ? { groups: () => groups } : {}) },
   });
   harness = h;
   const alice = await h.createAccount('Alice');
@@ -747,8 +704,9 @@ describe('TURN credentials', () => {
 
   it.each([
     [0.6, 'video-360', true],
-    [0.75, 'audio-only-relay', true],
-    [0.9, 'audio-only-relay', false],
+    [0.75, 'video-360', true],
+    [0.85, 'video-360', true],
+    [0.9, 'video-360', false],
   ])('applies the budget step at %s of the free tier', async (ratio, degrade, relayAvailable) => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes: () => Math.round(ratio * FREE_ALLOWANCE_BYTES) });
@@ -771,6 +729,24 @@ describe('TURN credentials', () => {
     bobClient.emit('call:ice-servers', { callId, protectIp: false });
     expect(await stun).toMatchObject({ relayOnly: false, degrade, iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }] });
     expect(turn.generateSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the rolling day', 6 * 3600, '2026-06-14T12:00:00.000Z'],
+    ['the calendar month', 20 * 3600, '2026-06-01T00:00:00.000Z'],
+  ])('counts group call relay time towards the limit of %s', async (_window, seconds, windowStart) => {
+    const turn = fakeTurn();
+    const groupRelay = vi.fn((_userId: string, fromIso: string) => Promise.resolve(fromIso === windowStart ? seconds : 0));
+    const { h, alice, room, aliceClient, bobClient } = await setup({ turn, groups: { enabled: () => false, isInCall: () => Promise.resolve(false), relaySecondsForUser: groupRelay } });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+
+    const refused = expectError(aliceClient, 'call:ice-servers');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: true });
+
+    expect((await refused).code).toBe('call.relayUnavailable');
+    expect(turn.generateSpy).not.toHaveBeenCalled();
+    expect(groupRelay).toHaveBeenCalledWith(alice.user.id, windowStart, '2026-06-15T12:00:00.000Z');
   });
 
   it('refuses a relay credential that could cross the hard stop', async () => {
@@ -2285,5 +2261,34 @@ describe('call transfer between devices', () => {
     const refused = expectError(bobTablet, 'call:transfer-accept');
     bobTablet.emit('call:transfer-accept', { callId, envelope: 'forged' });
     expect((await refused).code).toBe('call.notAllowed');
+  });
+});
+
+describe('group capability on the heartbeat', () => {
+  it('accepts heartbeats with and without groups and still posts the system message of a call that is never upgraded', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const errors = collectEvents<ErrorEvent>(aliceClient, 'error');
+
+    aliceClient.emit('call:heartbeat', { callId, groups: true, device: 'alice-device-token-0001' });
+    bobClient.emit('call:heartbeat', { callId });
+    await beat(aliceClient, callId, false);
+    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
+    aliceClient.emit('call:hangup', { callId });
+
+    expect(await ended).toMatchObject({ callId, reason: 'completed' });
+    expect(errors).toEqual([]);
+    await vi.waitFor(async () => expect(await systemEventTypes(h, room.id)).toEqual(['call.ended']));
+  });
+
+  it('rejects a groups flag that is not true', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+
+    const error = expectError(aliceClient, 'call:heartbeat');
+    aliceClient.emit('call:heartbeat', { callId, groups: false });
+    expect((await error).code).toBe('validation.invalidPayload');
   });
 });

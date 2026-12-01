@@ -12,9 +12,10 @@ const SAMPLE_PARAMS: Partial<Record<ErrorCode, object>> = {
   'e2e.lookupTooLarge': { maxItems: 200 },
   'room.groupFull': { maxMembers: 150 },
   'auth.signatureStale': { serverTime: 1_700_000_000_000 },
+  'groupCall.roomBusy': { callId: 'AAAAAAAAAAAAAAAAAAAAAA' },
 };
 
-const CODE_PATTERN = /^(auth|call|push|user|room|message|e2e|upload|linkPreview|gifs|rateLimit|validation|internal)\.[a-z][A-Za-z]+$/;
+const CODE_PATTERN = /^(auth|call|groupCall|push|user|room|message|e2e|upload|linkPreview|gifs|rateLimit|validation|internal)\.[a-z][A-Za-z]+$/;
 
 describe('error catalog', () => {
   it('lists every catalog entry in ERROR_CODES', () => {
