@@ -92,7 +92,7 @@ Files follow the same path: the browser encrypts them, uploads the ciphertext to
 <table>
   <tr>
     <td width="50%" valign="top">
-      <p><img alt="" src="./.github/assets/icons/realtime.svg" width="40" height="40"><br><strong>Real time</strong><br>142 typed Socket.IO events for messages, presence, typing and recording indicators, and read receipts, with session recovery after short disconnections.</p>
+      <p><img alt="" src="./.github/assets/icons/realtime.svg" width="40" height="40"><br><strong>Real time</strong><br>173 typed Socket.IO events for messages, presence, typing and recording indicators, and read receipts, with session recovery after short disconnections.</p>
       <br>
       <p><img alt="" src="./.github/assets/icons/calls.svg" width="40" height="40"><br><strong>Call signaling</strong><br>Voice and video calls with signed signaling, Cloudflare TURN credentials, call transfer between devices, and Web Push for incoming calls. Group calls of up to 8 people over the Cloudflare SFU, behind a flag.</p>
       <br>

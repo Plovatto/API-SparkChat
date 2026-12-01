@@ -92,9 +92,9 @@ Arquivos seguem o mesmo caminho: o navegador cifra, envia o texto cifrado para `
 <table>
   <tr>
     <td width="50%" valign="top">
-      <p><img alt="" src="./.github/assets/icons/realtime.svg" width="40" height="40"><br><strong>Tempo real</strong><br>142 eventos tipados de Socket.IO para mensagens, presença, indicadores de digitação e gravação e confirmação de leitura, com recuperação da sessão após quedas curtas.</p>
+      <p><img alt="" src="./.github/assets/icons/realtime.svg" width="40" height="40"><br><strong>Tempo real</strong><br>173 eventos tipados de Socket.IO para mensagens, presença, indicadores de digitação e gravação e confirmação de leitura, com recuperação da sessão após quedas curtas.</p>
       <br>
-      <p><img alt="" src="./.github/assets/icons/calls.svg" width="40" height="40"><br><strong>Sinalização de chamadas</strong><br>Chamadas de voz e vídeo com sinalização assinada, credenciais TURN do Cloudflare, transferência entre aparelhos e Web Push para chamadas recebidas.</p>
+      <p><img alt="" src="./.github/assets/icons/calls.svg" width="40" height="40"><br><strong>Sinalização de chamadas</strong><br>Chamadas de voz e vídeo com sinalização assinada, credenciais TURN do Cloudflare, transferência entre aparelhos e Web Push para chamadas recebidas. Chamadas em grupo de até 8 pessoas pelo SFU do Cloudflare, atrás de uma flag.</p>
       <br>
       <p><img alt="" src="./.github/assets/icons/media.svg" width="40" height="40"><br><strong>Mídia cifrada</strong><br>Fotos, áudios, arquivos, fotos de perfil e GIFs guardados no Cloudflare R2 como texto cifrado, com limites de tamanho, cota de armazenamento e conferência dos bytes do que não for cifrado.</p>
     </td>
@@ -268,6 +268,9 @@ As variáveis são lidas do `.env` e validadas com Zod na inicialização, entã
 | `PASSWORD_SCRYPT_COST`                                                        | `65536`                 | Custo do scrypt, potência de 2 até `131072`                             |
 | `PASSWORD_LENGTH_DECLARATION_REQUIRED`                                        | `false`                 | Exige que o cliente declare o tamanho da senha no cadastro              |
 | `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`                         |                         | Retransmissão TURN nas chamadas. Defina as duas ou nenhuma              |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ANALYTICS_API_TOKEN`                     |                         | Obrigatórias para TURN e chamadas em grupo: leem o uso medido. Defina as duas ou nenhuma |
+| `GROUP_CALLS_ENABLED`                                                         | `false`                 | Liga as chamadas em grupo em salas de até 8 pessoas                     |
+| `CLOUDFLARE_SFU_APP_ID`, `CLOUDFLARE_SFU_APP_SECRET`                          |                         | App do SFU do Cloudflare Realtime para chamadas em grupo. Defina as duas ou nenhuma |
 | `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` |                         | Notificações Web Push. Defina as três ou nenhuma                        |
 | `KLIPY_API_KEY`                                                               |                         | Liga a galeria de GIFs                                                  |
 | `GIF_PROVIDER`                                                                | `klipy`                 | `klipy`, ou `fake` para testes locais                                   |
@@ -279,6 +282,7 @@ As variáveis são lidas do `.env` e validadas com Zod na inicialização, entã
 <summary>Chamadas, push e GIFs</summary>
 
 - **TURN.** `CLOUDFLARE_TURN_KEY_ID` e `CLOUDFLARE_TURN_API_TOKEN` habilitam credenciais TURN do Cloudflare Realtime para as chamadas de voz e vídeo. Sem elas, as chamadas usam só STUN e a retransmissão fica indisponível.
+- **Chamadas em grupo.** `GROUP_CALLS_ENABLED=true` liga as chamadas em grupo em salas de até 8 pessoas. Duas pessoas falam direto, com as mesmas regras de TURN das chamadas 1:1, e a terceira pessoa leva a chamada para o SFU do Cloudflare Realtime. Precisa do par do SFU (`CLOUDFLARE_SFU_APP_ID` e `CLOUDFLARE_SFU_APP_SECRET`) e do par de analytics: sem qualquer um deles, as chamadas em grupo ficam desligadas e a API registra no log quais variáveis faltam. Cada participante no SFU tem uma reserva de 5 minutos contada no pior caso (8 Mbit/s por faixa de vídeo e 512 kbit/s por faixa de áudio) dentro do mesmo limite de 900 GB. As câmeras enviam duas camadas de simulcast (720p e 360p até 4 pessoas, 360p e 180p de 5 a 8), e a partir de 60% da franquia todos recebem a menor; a partir de 85%, nenhuma chamada nova abre no SFU, mas ainda dá para entrar numa que já está lá; em 90%, as chamadas no SFU terminam e as de 2 pessoas seguem direto. A chamada nunca cai para só áudio. Ao iniciar, as chamadas em grupo que sobraram da execução anterior terminam com `server-restart`, as credenciais TURN delas são revogadas e toda sessão do SFU ainda aberta é lida e fechada em segundo plano, mesmo com a flag desligada, desde que o par do SFU esteja definido; chamadas 1:1 em andamento não são afetadas. Ligue a flag só depois de publicar o cliente com chamadas em grupo.
 - **Web Push.** `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY` e `WEB_PUSH_SUBJECT` habilitam as notificações com o app fechado (chamada recebida, fim da chamada e aviso de nova mensagem). Sem elas o recurso fica desligado: `push:config` responde `{ enabled: false, publicKey: null }`, `push:subscribe` é recusado e nada é enviado. As chaves são um par VAPID P-256 em base64url (`npx web-push generate-vapid-keys`), e o subject é um endereço `mailto:` ou uma URL `https:` de contato. As notificações levam só identificadores opacos (`callId`, `roomId`), nunca nomes, conteúdo ou chaves, e só vão para serviços de push conhecidos.
 - **GIFs.** `KLIPY_API_KEY` liga a galeria de GIFs com a API do KLIPY. Sem ela, `GET /api/gifs/status` responde `enabled: false`. `GIF_PROVIDER=fake` é um provedor determinístico para testes e E2E locais, e a API se recusa a subir com ele quando `NODE_ENV=production`.
 
@@ -350,6 +354,7 @@ src/
 │   ├── avatars/       # Fotos de perfil e de grupo cifradas
 │   ├── calls/         # Sinalização de chamadas, credenciais TURN, transferências e limites
 │   ├── gifs/          # Galeria de GIFs (provedor KLIPY, provedor falso, proxy de miniaturas)
+│   ├── group-calls/   # Chamadas em grupo nas salas (topologias direta e SFU, reservas e limpeza ao iniciar)
 │   ├── link-preview/  # Prévia de links (busca com proteção SSRF, cache e proxy de imagem)
 │   ├── messages/      # Mensagens, uploads, presença, digitação e gravação
 │   ├── push/          # Inscrições e envio de Web Push

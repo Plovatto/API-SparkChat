@@ -40,18 +40,21 @@ export function newDevice(): string {
   return randomBytes(16).toString('base64url');
 }
 
-export async function setup(options: { enabled?: boolean; turnProvider?: TurnProvider } = {}): Promise<Harness> {
+export async function setup(options: { enabled?: boolean; withoutMedia?: boolean; turnProvider?: TurnProvider } = {}): Promise<Harness> {
   clock.now = START;
   measured = 0;
   const h = await startSocketHarness({
     calls: { now: () => clock.now, measuredBytes: () => measured, ...(options.turnProvider ? { turnProvider: options.turnProvider } : {}) },
-    groups: { enabled: options.enabled ?? true },
+    groups: { enabled: options.enabled ?? true, ...(options.withoutMedia ? { withoutMedia: true } : {}) },
   });
   harness = h;
   return h;
 }
 
 export function media(h: Harness) {
+  if (!h.groupMedia) {
+    throw new Error('group media is off');
+  }
   return h.groupMedia;
 }
 

@@ -393,12 +393,14 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   }
 
   async closeLeftovers(): Promise<void> {
-    for (const session of await this.repository.unclosedSessions()) {
-      await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`, 'Failed to close a leftover sfu session', () =>
-        this.queue.run(session.participantId, () => this.closeLeftoverSession(session.id)),
-      );
-    }
-    await this.retryCloses();
+    await this.exclusive(undefined, async () => {
+      for (const session of await this.repository.unclosedSessions()) {
+        await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`, 'Failed to close a leftover sfu session', () =>
+          this.queue.run(session.participantId, () => this.closeLeftoverSession(session.id)),
+        );
+      }
+      await this.retryCloses();
+    });
   }
 
   async enforceLevel(): Promise<void> {

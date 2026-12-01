@@ -47,7 +47,7 @@ export interface SocketHarnessOptions {
     measuredBytes?: () => number;
     groups?: (db: Awaited<ReturnType<typeof buildRoomService>>['db']) => GroupCallBridge;
   };
-  groups?: { enabled: boolean };
+  groups?: { enabled: boolean; withoutMedia?: boolean };
   push?: { sender?: PushSender; publicKey?: string; limiter?: PushRateLimiter };
   transparency?: boolean;
   scheduledMessages?: NonNullable<Parameters<typeof registerSocketHandlers>[1]['scheduledMessages']>;
@@ -102,7 +102,9 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
   const groupCallRepository = new GroupCallRepository(services.db);
   const groupsEnabled = options.groups?.enabled ?? false;
   const groupSfu = new FakeSfu();
-  const groupMedia = new RecordingGroupCallMedia(groupCallRepository, groupSfu, new RecordingSfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, { now: clock });
+  const groupMedia = options.groups?.withoutMedia
+    ? null
+    : new RecordingGroupCallMedia(groupCallRepository, groupSfu, new RecordingSfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, { now: clock });
   const groupBridge = options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupsEnabled);
   const callService = new CallService(
     io,

@@ -290,6 +290,9 @@ export class GroupCallService {
   }
 
   async onUserBlocked(userId: string, blockedUserId: string): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
     const found = await this.repository.findActiveForUser(userId);
     if (!found || found.call.origin !== 'private') {
       return;
@@ -448,6 +451,9 @@ export class GroupCallService {
   }
 
   async releaseSocket(socketId: string, userId: string): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
     const found = await this.repository.findActiveForUser(userId);
     if (!found) {
       return;
@@ -461,6 +467,9 @@ export class GroupCallService {
   }
 
   async onRoomMemberRemoved(roomId: string, userId: string): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
     const call = await this.repository.findLiveByRoom(roomId);
     if (!call) {
       return;

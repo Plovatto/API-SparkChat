@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CallRateLimiter, type TurnProvider } from '@/modules/calls/index.js';
 import { SFU_RETRY_BACKOFF_MAX_MS } from '@/modules/group-calls/group-call.media.js';
-import { GroupCallMedia, GroupCallService, SfuLeases } from '@/modules/group-calls/index.js';
+import { createGroupCallBridge, GroupCallMedia, GroupCallService, SfuLeases } from '@/modules/group-calls/index.js';
 import { SFU_CLOSE_GRACE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { fakeTurn } from './support/fake-turn.js';
-import { clock, closeScenario, ENVELOPE, liveRows, member, oneToOne, privateRoom, setup, sfuCall, type Harness, type Member } from './support/group-call-scenario.js';
+import { clock, closeScenario, ENVELOPE, groupOf, liveRows, member, newCallId, oneToOne, privateRoom, setup, sfuCall, type Harness, type Member } from './support/group-call-scenario.js';
 import { collectEvents, waitForEvent } from './support/socket-harness.js';
 
 afterEach(() => {
@@ -12,13 +12,18 @@ afterEach(() => {
   return closeScenario();
 });
 
-function restartedService(h: Harness, options: { enabled: boolean; turn?: TurnProvider }) {
+function restarted(h: Harness, options: { enabled: boolean; turn?: TurnProvider }) {
   const now = () => clock.now;
   const media = new GroupCallMedia(h.groupCallRepository, h.groupSfu, new SfuLeases(h.realtimeQuota, h.callBudget, h.groupCallRepository, now), h.callBudget, { now });
-  return new GroupCallService(h.io, h.groupCallRepository, h.roomService, h.callService, h.callBudget, media, new CallRateLimiter(now), options.turn ?? null, {
+  const service = new GroupCallService(h.io, h.groupCallRepository, h.roomService, h.callService, h.callBudget, media, new CallRateLimiter(now), options.turn ?? null, {
     enabled: options.enabled,
     now,
   });
+  return { media, service };
+}
+
+function restartedService(h: Harness, options: { enabled: boolean; turn?: TurnProvider }) {
+  return restarted(h, options).service;
 }
 
 async function leftoverSession(h: Harness, callId: string, user: Member, mids: string[], unrecorded: string[] = []): Promise<string> {
@@ -45,6 +50,32 @@ async function leftoverSession(h: Harness, callId: string, user: Member, mids: s
   h.groupSfu.seedActive(sessionId, [...mids, ...unrecorded]);
   clock.now += 1;
   return sessionId;
+}
+
+async function seededGroupCall(h: Harness, members: Member[]): Promise<string> {
+  const [first, ...others] = members;
+  if (!first) {
+    throw new Error('no members');
+  }
+  const callId = newCallId();
+  const roomId = await groupOf(h, first, others);
+  const joinedAt = new Date(clock.now).toISOString();
+  const participant = (user: Member) => ({ id: `p-${user.id}`, userId: user.id, deviceToken: user.device, authSessionId: `auth-${user.id}`, joinedAt });
+  await h.groupCallRepository.createRoomCall({ id: callId, origin: 'room', roomId, sourceCallId: null, kind: 'video', createdBy: first.id, createdAt: joinedAt }, participant(first));
+  for (const other of others) {
+    await h.groupCallRepository.join(callId, participant(other));
+  }
+  return callId;
+}
+
+async function oneToOneHappyPath(h: Harness, caller: Member, callee: Member): Promise<void> {
+  const callId = await oneToOne(caller, callee, await privateRoom(h, caller, callee), { caller: false, callee: false });
+  const signal = waitForEvent(callee.client, 'call:signal');
+  caller.client.emit('call:signal', { callId, to: callee.id, envelope: ENVELOPE });
+  expect(await signal).toEqual({ callId, from: caller.id, envelope: ENVELOPE });
+  const ended = waitForEvent<{ callId: string; reason: string }>(callee.client, 'call:ended');
+  caller.client.emit('call:hangup', { callId });
+  expect(await ended).toMatchObject({ callId });
 }
 
 async function liveOneToOne(h: Harness, dave: Member) {
@@ -125,6 +156,24 @@ describe('group call boot cleanup', () => {
     expect(h.groupSfu.sessionReads).toHaveLength(reads);
   });
 
+  it('runs the boot sfu pass under the maintenance lock, so maintenance never closes the same session at once', async () => {
+    const { h, alice, callId } = await sfuCall();
+    const session = await leftoverSession(h, callId, alice, ['0']);
+    const release = h.groupSfu.hold('getSession');
+    const { media, service } = restarted(h, { enabled: true });
+
+    await service.closeLeftovers();
+    await vi.waitFor(() => expect(h.groupSfu.sessionReads).toEqual([session]));
+    expect(await media.runMaintenance([])).toEqual({ expired: [], endCalls: [] });
+    await media.maintainLeftovers();
+    expect(h.groupSfu.count('closeTracks')).toBe(0);
+    release();
+
+    await vi.waitFor(async () => expect((await h.groupCallRepository.findSession(session))?.closedAt).toBe(clock.now));
+    expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
+    expect(h.groupSfu.sessionReads).toEqual([session]);
+  });
+
   it('revokes the stored TURN credentials of group participants on boot', async () => {
     const turn = fakeTurn();
     const { h, alice, bob, callId } = await sfuCall();
@@ -143,8 +192,11 @@ describe('group call boot cleanup', () => {
 });
 
 describe('group calls with the flag off', () => {
-  it('behaves exactly like before for 1:1 calls and never reaches the sfu', async () => {
-    const h = await setup({ enabled: false });
+  it.each([
+    ['without the sfu pair', true],
+    ['with the sfu pair', false],
+  ])('behaves exactly like before for 1:1 calls and never reaches the sfu (%s)', async (_label, withoutMedia) => {
+    const h = await setup({ enabled: false, withoutMedia });
     const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
     const config = waitForEvent(alice.client, 'call:config');
     alice.client.emit('call:sync', {});
@@ -154,18 +206,51 @@ describe('group calls with the flag off', () => {
     expect(await availability).toEqual({ available: false });
     const pushes = collectEvents(bob.client, 'group-call:availability');
 
-    const callId = await oneToOne(alice, bob, await privateRoom(h, alice, bob), { caller: false, callee: false });
-    const signal = waitForEvent(bob.client, 'call:signal');
-    alice.client.emit('call:signal', { callId, to: bob.id, envelope: ENVELOPE });
-    expect(await signal).toEqual({ callId, from: alice.id, envelope: ENVELOPE });
-    const ended = waitForEvent<{ callId: string; reason: string }>(bob.client, 'call:ended');
-    alice.client.emit('call:hangup', { callId });
-    expect(await ended).toMatchObject({ callId });
+    await oneToOneHappyPath(h, alice, bob);
     await h.groupCallService.runMaintenance();
     await h.groupCallService.runMaintenance();
 
     expect(h.groupSfu.log).toEqual([]);
     expect(pushes).toEqual([]);
     expect(await h.groupCallService.hasLeftovers()).toBe(false);
+  });
+
+  it('ends leftover group calls on boot without the sfu pair, reports the open sessions and keeps 1:1 calls working', async () => {
+    const h = await setup({ enabled: false, withoutMedia: true });
+    const [alice, bob, carol, dave] = [await member(h, 'Alice'), await member(h, 'Bobby'), await member(h, 'Carol'), await member(h, 'Daveo')];
+    const callId = await seededGroupCall(h, [alice, bob, carol]);
+    await leftoverSession(h, callId, alice, ['0', '1']);
+    const bridge = createGroupCallBridge(h.groupCallRepository, false);
+    expect(await bridge.isInCall(alice.id)).toBe(true);
+
+    expect(await h.groupCallService.closeLeftovers()).toEqual({ pendingCloses: 1 });
+
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'server-restart' });
+    expect(await liveRows(h, callId)).toEqual([]);
+    expect(await h.groupCallRepository.hasOverdueCloses(clock.now)).toBe(true);
+    expect(await h.groupCallService.hasLeftovers()).toBe(false);
+    expect(await bridge.isInCall(alice.id)).toBe(false);
+    await h.groupCallService.runMaintenance();
+    await oneToOneHappyPath(h, dave, carol);
+    expect(h.groupSfu.log).toEqual([]);
+  });
+
+  it('reads no group call rows on logout, room removal or block, while the bridge still reads them', async () => {
+    const h = await setup({ enabled: false, withoutMedia: true });
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const callId = await seededGroupCall(h, [alice, bob]);
+    const roomId = (await h.groupCallRepository.findById(callId))?.roomId ?? '';
+    const byUser = vi.spyOn(h.groupCallRepository, 'findActiveForUser');
+    const byRoom = vi.spyOn(h.groupCallRepository, 'findLiveByRoom');
+
+    await h.groupCallService.releaseSocket(alice.client.id ?? '', alice.id);
+    await h.groupCallService.onRoomMemberRemoved(roomId, bob.id);
+    await h.groupCallService.onUserBlocked(alice.id, bob.id);
+
+    expect(byUser).not.toHaveBeenCalled();
+    expect(byRoom).not.toHaveBeenCalled();
+    const bridge = createGroupCallBridge(h.groupCallRepository, false);
+    expect(await bridge.isInCall(bob.id)).toBe(true);
+    expect(await bridge.relaySecondsForUser(bob.id, new Date(clock.now - 1000).toISOString(), new Date(clock.now).toISOString())).toBe(0);
   });
 });

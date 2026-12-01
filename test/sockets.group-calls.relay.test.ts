@@ -193,15 +193,18 @@ describe('group call direct signalling', () => {
     alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'queued' });
     await settle();
     const dropped = await tab(h, bob);
+    const droppedId = dropped.id;
+    if (!droppedId) {
+      throw new Error('socket not connected');
+    }
     const getRoomById = h.roomService.getRoomById.bind(h.roomService);
     const roomRead = vi.spyOn(h.roomService, 'getRoomById').mockImplementationOnce(async (roomId) => {
       dropped.disconnect();
-      await settle();
+      await vi.waitFor(() => expect(h.io.sockets.sockets.has(droppedId)).toBe(false));
       return getRoomById(roomId);
     });
     dropped.emit('group-call:sync', { device: bob.device });
     await vi.waitFor(() => expect(roomRead).toHaveBeenCalled());
-    await settle(300);
 
     const returned = await tab(h, bob);
     const signals = collectEvents(returned, 'group-call:signal');
@@ -224,7 +227,6 @@ describe('group call direct signalling', () => {
     const state = waitForEvent(other, 'group-call:state');
     other.emit('group-call:sync', { device });
     await state;
-    await settle();
     expect(signals).toEqual([]);
   });
 
