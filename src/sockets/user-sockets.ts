@@ -34,6 +34,10 @@ export function listUserSockets(io: AppServer, userId: string): AppSocket[] {
   return sockets;
 }
 
+export function listSignedInSockets(io: AppServer): AppSocket[] {
+  return [...io.sockets.sockets.values()].filter((socket) => socket.data.userId !== undefined);
+}
+
 export function findSocketsBoundToUser(io: AppServer, userId: string): AppSocket[] {
   const found = new Map<string, AppSocket>();
   for (const socket of io.sockets.sockets.values()) {

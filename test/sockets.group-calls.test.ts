@@ -1,8 +1,11 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallParticipants } from '@/database/schema.js';
+import { listSocketEvents } from '@/docs/socket-registry.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
+import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
 import {
+  beat,
   GB,
   clock,
   closeScenario,
@@ -23,7 +26,7 @@ import {
   tab,
   type Member,
 } from './support/group-call-scenario.js';
-import { collectEvents, settle, waitForEvent } from './support/socket-harness.js';
+import { collectEvents, settle, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 afterEach(closeScenario);
 
@@ -358,5 +361,118 @@ describe('group call lifecycle', () => {
     const config = waitForEvent(client, 'call:config');
     await h.resume(client, alice.user.id, alice.sessionToken);
     expect(await config).toEqual({ enabled: true, relayAvailable: false, degrade: 'none', groups: true });
+  });
+});
+
+describe('group call screen share flag', () => {
+  it('broadcasts who is sharing the screen from the heartbeat media state', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    const mediaOf = (state: { participants: { userId: string; media?: unknown }[] }) => state.participants.find((participant) => participant.userId === alice.id)?.media;
+
+    const sharing = stateWith(bob.client, (state) => mediaOf(state) !== undefined);
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: true } });
+    expect(mediaOf(await sharing)).toEqual({ muted: false, camera: true, screen: true });
+
+    const stopped = stateWith(bob.client, (state) => (mediaOf(state) as { screen?: boolean } | undefined)?.screen === undefined);
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: false } });
+    expect(mediaOf(await stopped)).toEqual({ muted: false, camera: true });
+
+    const states = collectEvents(bob.client, 'group-call:state');
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true } });
+    await beat(h, alice, callId);
+    expect(states).toHaveLength(0);
+  });
+
+  it('refuses a screen flag that is not a boolean', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    const error = await errorOf(alice.client, 'group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: 'yes' } });
+    expect(error.code).toBe('validation.invalidPayload');
+  });
+});
+
+describe('group call availability', () => {
+  function availabilityOf(client: TestClient): Promise<{ available: boolean }> {
+    const result = waitForEvent<{ available: boolean }>(client, 'group-call:availability');
+    client.emit('group-call:availability');
+    return result;
+  }
+
+  it('answers only whether a new group call can start, without reasons or numbers', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    expect(await availabilityOf(alice.client)).toEqual({ available: true });
+
+    await meterAt(h, 860 * GB);
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+  });
+
+  it('reports unavailable while the meter is unhealthy or an sfu close is overdue', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    const overdue = vi.spyOn(h.groupCallRepository, 'hasOverdueCloses').mockResolvedValueOnce(true);
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    overdue.mockRestore();
+
+    vi.spyOn(h.callBudget, 'snapshot').mockResolvedValueOnce({ ...(await h.callBudget.snapshot()), healthy: false });
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    expect(await availabilityOf(alice.client)).toEqual({ available: true });
+  });
+
+  it('fails closed when the check itself fails', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    vi.spyOn(h.groupCallRepository, 'hasOverdueCloses').mockRejectedValueOnce(new Error('db down'));
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+  });
+
+  it('reports unavailable with the flag off without touching the meter or the database', async () => {
+    const h = await setup({ enabled: false });
+    const alice = await member(h, 'Alice');
+    const snapshot = vi.spyOn(h.callBudget, 'snapshot');
+    const overdue = vi.spyOn(h.groupCallRepository, 'hasOverdueCloses');
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    await h.groupCallService.runMaintenance();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(overdue).not.toHaveBeenCalled();
+  });
+
+  it('pushes a change to every signed-in socket and nothing to anonymous ones', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const anonymous = await h.connect();
+    await h.groupCallService.runMaintenance();
+    const aliceEvents = collectEvents(alice.client, 'group-call:availability');
+    const bobEvents = collectEvents(bob.client, 'group-call:availability');
+    const anonymousEvents = collectEvents(anonymous, 'group-call:availability');
+
+    await h.groupCallService.runMaintenance();
+    await settle();
+    expect(aliceEvents).toHaveLength(0);
+
+    await meterAt(h, 860 * GB);
+    await h.groupCallService.runMaintenance();
+    await settle();
+    expect(aliceEvents).toEqual([{ available: false }]);
+    expect(bobEvents).toEqual([{ available: false }]);
+
+    await meterAt(h, 100 * GB);
+    await h.groupCallService.runMaintenance();
+    await settle();
+    expect(aliceEvents).toEqual([{ available: false }, { available: true }]);
+    expect(anonymousEvents).toHaveLength(0);
+  });
+
+  it('is rate limited like the other group call actions and documented', () => {
+    const { events } = DEFAULT_SOCKET_EVENT_BUDGETS;
+    expect(events['group-call:availability']).toEqual(events['group-call:join']);
+    const documented = JSON.stringify(listSocketEvents());
+    expect(documented).toContain('group-call:availability');
   });
 });

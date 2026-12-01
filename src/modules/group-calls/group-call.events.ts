@@ -1,11 +1,15 @@
 import type { CallKind, CallMediaState, IceServer } from '../calls/index.js';
 import type { GroupCallEndReason, GroupCallOrigin, GroupDegrade, GroupTopology, ParticipantLeaveReason } from './group-call.types.js';
 
+export interface GroupCallMediaState extends CallMediaState {
+  screen?: boolean;
+}
+
 export interface GroupCallParticipantView {
   userId: string;
   joinedAt: string;
   live: boolean;
-  media?: CallMediaState;
+  media?: GroupCallMediaState;
 }
 
 export interface GroupCallStatePayload {
@@ -61,7 +65,8 @@ export interface GroupCallClientToServerEvents {
   'group-call:join': (payload: { callId: string; device: string }) => void;
   'group-call:decline': (payload: { callId: string }) => void;
   'group-call:leave': (payload: { callId: string }) => void;
-  'group-call:heartbeat': (payload: { callId: string; device: string; relayed?: boolean; media?: CallMediaState }) => void;
+  'group-call:heartbeat': (payload: { callId: string; device: string; relayed?: boolean; media?: GroupCallMediaState }) => void;
+  'group-call:availability': () => void;
   'group-call:sync': (payload?: { device?: string }) => void;
   'group-call:signal': (payload: { callId: string; to: string; envelope: string }) => void;
   'group-call:keys': (payload: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }) => void;
@@ -84,4 +89,5 @@ export interface GroupCallServerToClientEvents {
   'group-call:candidates-result': (payload: { callId: string; userIds: string[] }) => void;
   'group-call:invite-update': (payload: { callId: string; inviteeId: string; outcome: GroupCallInviteOutcome }) => void;
   'group-call:upgraded': (payload: { fromCallId: string; callId: string }) => void;
+  'group-call:availability': (payload: { available: boolean }) => void;
 }

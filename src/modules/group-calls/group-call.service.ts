@@ -3,7 +3,7 @@ import { logger } from '../../config/logger.js';
 import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
 import type { AppServer } from '../../sockets/events.js';
-import { emitToUser, isUserSocket, userRoom } from '../../sockets/user-sockets.js';
+import { emitToUser, isUserSocket, listSignedInSockets, userRoom } from '../../sockets/user-sockets.js';
 import {
   issueCommittedCredential,
   MAX_CALL_DURATION_MS,
@@ -17,7 +17,6 @@ import {
   type CallActor,
   type CallBudget,
   type CallKind,
-  type CallMediaState,
   type CallPushNotifier,
   type CallRateLimiter,
   type CallRecord,
@@ -35,6 +34,7 @@ import type {
   GroupCallInviteOutcome,
   GroupCallKeyEnvelope,
   GroupCallLeftReason,
+  GroupCallMediaState,
   GroupCallReadyTopology,
   GroupCallStatePayload,
 } from './group-call.events.js';
@@ -103,12 +103,13 @@ export class GroupCallService {
   private readonly aloneSince = new Map<string, number>();
   private readonly bindings = new Map<string, string>();
   private readonly beats = new Map<string, number>();
-  private readonly mediaStates = new Map<string, CallMediaState>();
+  private readonly mediaStates = new Map<string, GroupCallMediaState>();
   private readonly signalQueue = new SignalQueue();
   private readonly relayedKeys = new GroupKeyStore();
   private readonly sfuSince = new Map<string, number>();
   private readonly incoming = new Map<string, GroupCallIncomingPayload>();
   private maintaining = false;
+  private announcedAvailability: boolean | null = null;
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly push: CallPushNotifier | null;
@@ -138,6 +139,15 @@ export class GroupCallService {
       return false;
     }
     return !(await this.repository.hasOverdueCloses(this.now() - SFU_CLOSE_GRACE_MS));
+  }
+
+  async availability(): Promise<boolean> {
+    try {
+      return await this.available();
+    } catch (err) {
+      logger.error({ err }, 'Group call availability check failed');
+      return false;
+    }
   }
 
   async start(actor: CallActor, input: { callId: string; roomId: string; kind: CallKind; device: string }): Promise<void> {
@@ -288,7 +298,7 @@ export class GroupCallService {
     });
   }
 
-  async heartbeat(actor: CallActor, input: { callId: string; device: string; relayed?: boolean; media?: CallMediaState }): Promise<void> {
+  async heartbeat(actor: CallActor, input: { callId: string; device: string; relayed?: boolean; media?: GroupCallMediaState }): Promise<void> {
     this.requireEnabled();
     await this.queue.run(input.callId, async () => {
       const call = await this.requireActiveCall(input.callId);
@@ -463,6 +473,19 @@ export class GroupCallService {
     await this.guardedMaintenance('media', () => this.maintainMedia());
     await this.guardedMaintenance('invites', () => this.expireRingingInvites());
     await this.guardedMaintenance('credentials', () => this.sweepCredentials());
+    await this.guardedMaintenance('availability', () => this.announceAvailability());
+  }
+
+  private async announceAvailability(): Promise<void> {
+    const available = await this.availability();
+    const previous = this.announcedAvailability;
+    this.announcedAvailability = available;
+    if (previous === null || previous === available) {
+      return;
+    }
+    for (const socket of listSignedInSockets(this.io)) {
+      socket.emit('group-call:availability', { available });
+    }
   }
 
   private async maintainCalls(): Promise<void> {
@@ -1218,10 +1241,11 @@ export class GroupCallService {
     return bound === socketId || !this.isConnected(bound);
   }
 
-  private rememberMedia(participantId: string, media: CallMediaState): boolean {
+  private rememberMedia(participantId: string, media: GroupCallMediaState): boolean {
     const previous = this.mediaStates.get(participantId);
-    this.mediaStates.set(participantId, { muted: media.muted, camera: media.camera });
-    return !previous || previous.muted !== media.muted || previous.camera !== media.camera;
+    const screen = media.screen === true;
+    this.mediaStates.set(participantId, { muted: media.muted, camera: media.camera, ...(screen ? { screen } : {}) });
+    return !previous || previous.muted !== media.muted || previous.camera !== media.camera || (previous.screen === true) !== screen;
   }
 
   private bind(participantId: string, socketId: string, nowMs: number): void {

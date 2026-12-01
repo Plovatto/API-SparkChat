@@ -22,11 +22,14 @@ export interface GroupCallSocketDeps {
 const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().trim().min(1), kind: kindSchema, device: deviceSchema });
 const joinPayloadSchema = z.object({ callId: callIdSchema, device: deviceSchema });
 const callIdPayloadSchema = z.object({ callId: callIdSchema });
+const groupMediaStateSchema = mediaStateSchema
+  .extend({ screen: z.boolean().optional().openapi({ description: 'true enquanto este aparelho compartilha a tela. Ausente ou false quando não compartilha' }) })
+  .openapi({ description: 'Estado do microfone, da câmera e do compartilhamento de tela deste aparelho, repassado a todos os participantes em group-call:state' });
 const heartbeatPayloadSchema = z.object({
   callId: callIdSchema,
   device: deviceSchema,
   relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho na conexão direta. false revoga as credenciais TURN dele nesta chamada' }),
-  media: mediaStateSchema.optional(),
+  media: groupMediaStateSchema.optional(),
 });
 const syncPayloadSchema = z.object({ device: deviceSchema.optional() }).optional();
 
@@ -72,6 +75,7 @@ registerClientEvents('group-calls', {
   'group-call:ice-servers': callIdPayloadSchema,
   'group-call:invite': invitePayloadSchema,
   'group-call:candidates': callIdPayloadSchema,
+  'group-call:availability': null,
 });
 
 registerServerEvents(
@@ -89,6 +93,7 @@ registerServerEvents(
     'group-call:candidates-result',
     'group-call:invite-update',
     'group-call:upgraded',
+    'group-call:availability',
   ],
   {
     'group-call:incoming': z.object({
@@ -115,7 +120,10 @@ registerServerEvents(
             userId: z.string(),
             joinedAt: z.string(),
             live: z.boolean().openapi({ description: 'true enquanto o aparelho vinculado a esta participação segue conectado' }),
-            media: mediaStateSchema.optional(),
+            media: groupMediaStateSchema
+              .extend({ screen: z.literal(true).optional().openapi({ description: 'Presente só enquanto este participante compartilha a tela' }) })
+              .optional()
+              .openapi({ description: 'Último estado de microfone, câmera e tela informado no heartbeat. Ausente enquanto ele não informou' }),
           }),
         ),
         resumable: z.literal(true).optional().openapi({ description: 'Presente quando este aparelho retomou a participação que já era dele' }),
@@ -138,6 +146,12 @@ registerServerEvents(
       outcome: z.enum(['ringing', 'accepted', 'declined', 'expired']),
     }),
     'group-call:upgraded': z.object({ fromCallId: callIdSchema, callId: callIdSchema }),
+    'group-call:availability': z.object({
+      available: z.boolean().openapi({
+        description:
+          'true quando uma chamada em grupo nova pode começar agora. Resposta a group-call:availability e enviado de novo a todos os sockets autenticados quando muda. false com as chamadas em grupo desligadas',
+      }),
+    }),
   },
 );
 
@@ -164,7 +178,7 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   socket.on('group-call:heartbeat', (payload) => {
     handle('group-call:heartbeat', (actor) => {
       const { callId, device, relayed, media } = heartbeatPayloadSchema.parse(payload);
-      return groupCallService.heartbeat(actor, { callId, device, ...(relayed === undefined ? {} : { relayed }), ...(media ? { media } : {}) });
+      return groupCallService.heartbeat(actor, { callId, device, ...(relayed === undefined ? {} : { relayed }), ...(media ? { media: { ...media, screen: media.screen === true } } : {}) });
     });
   });
 
@@ -195,6 +209,12 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
     handle('group-call:candidates', async (actor) => {
       const callId = callIdPayloadSchema.parse(payload).callId;
       socket.emit('group-call:candidates-result', { callId, userIds: await groupCallService.candidates(actor, callId) });
+    });
+  });
+
+  socket.on('group-call:availability', () => {
+    handle('group-call:availability', async () => {
+      socket.emit('group-call:availability', { available: await groupCallService.availability() });
     });
   });
 
