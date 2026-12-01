@@ -168,7 +168,7 @@ Errors always carry a stable `code`, such as `auth.required` or `rateLimit.api`,
 | scrypt hashing with a concurrency gate       | [`user.password.ts`](src/modules/users/user.password.ts)                                                                                                                |
 | Device-bound sessions and request signatures | [`user.session-signature.ts`](src/modules/users/user.session-signature.ts), [`user.device.ts`](src/modules/users/user.device.ts)                                        |
 | Room key envelopes and rotation              | [`room.key-envelope.ts`](src/modules/rooms/room.key-envelope.ts), [`room.rotation.ts`](src/modules/rooms/room.rotation.ts)                                              |
-| Key transparency log                         | [`src/modules/transparency`](src/modules/transparency), explained in [`docs/key-transparency.md`](docs/key-transparency.md) (in Portuguese)                             |
+| Key transparency log                         | [`src/modules/transparency`](src/modules/transparency), explained in [`docs/key-transparency.md`](docs/key-transparency.md)                                             |
 | Upload checks by file signature              | [`message.file-signature.ts`](src/modules/messages/message.file-signature.ts), [`message.upload.ts`](src/modules/messages/message.upload.ts)                            |
 | SSRF guard for link previews                 | [`link-preview.ssrf-guard.ts`](src/modules/link-preview/link-preview.ssrf-guard.ts)                                                                                     |
 | HTTP and socket rate limits                  | [`rate-limit.ts`](src/middleware/rate-limit.ts), [`socket-rate-limit.ts`](src/sockets/socket-rate-limit.ts), [`connection-limits.ts`](src/sockets/connection-limits.ts) |
@@ -301,7 +301,7 @@ Variables are read from `.env` and validated with Zod on startup, so the API ref
 <details>
 <summary>Key transparency</summary>
 
-`KEY_TRANSPARENCY_ENABLED` turns on an append-only Merkle log of each account's identity and signing keys, which authenticated sessions query over the socket (`kt:*`). In production it requires `KT_LOG_SIGNING_KEY`, generated with `npm run kt:keygen`. With the flag off, nothing changes. The optional `KT_WITNESS_*` variables publish only the signed head to a GitHub repository or a webhook. The rollout, backup, and witness steps are in [`docs/key-transparency.md`](docs/key-transparency.md) (in Portuguese).
+`KEY_TRANSPARENCY_ENABLED` turns on an append-only Merkle log of each account's identity and signing keys, which authenticated sessions query over the socket (`kt:*`). In production it requires `KT_LOG_SIGNING_KEY`, generated with `npm run kt:keygen`. With the flag off, nothing changes. The optional `KT_WITNESS_*` variables publish only the signed head to a GitHub repository or a webhook. The rollout, backup, and witness steps are in [`docs/key-transparency.md`](docs/key-transparency.md).
 
 </details>
 
