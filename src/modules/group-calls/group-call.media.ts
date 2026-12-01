@@ -371,15 +371,11 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   }
 
   async runMaintenance(liveCalls: MaintainedCall[], options: { serialize?: CallSerializer } = {}): Promise<MediaMaintenanceResult> {
-    if (this.maintaining) {
-      return { expired: [], endCalls: [] };
-    }
-    this.maintaining = true;
-    try {
-      return await this.maintain(liveCalls, options.serialize ?? ((_callId, task) => task()));
-    } finally {
-      this.maintaining = false;
-    }
+    return this.exclusive({ expired: [], endCalls: [] }, () => this.maintain(liveCalls, options.serialize ?? ((_callId, task) => task())));
+  }
+
+  async maintainLeftovers(): Promise<void> {
+    await this.exclusive(undefined, () => this.settleCloses());
   }
 
   async retryCloses(): Promise<void> {
@@ -396,6 +392,15 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       }
     }
     await this.reconcileSuspects(retried);
+  }
+
+  async closeLeftovers(): Promise<void> {
+    for (const session of await this.repository.unclosedSessions()) {
+      await this.withBackoff(`${CLOSE_RETRY_PREFIX}${session.id}`, 'Failed to close a leftover sfu session', () =>
+        this.queue.run(session.participantId, () => this.closeLeftoverSession(session.id)),
+      );
+    }
+    await this.retryCloses();
   }
 
   async enforceLevel(): Promise<void> {
@@ -603,10 +608,26 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     for (const participantId of kept) {
       await this.guarded('Failed to close pulls beyond the lease', () => this.queue.run(participantId, () => this.closeExcessPulls(participantId)));
     }
-    await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
-    await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
+    await this.settleCloses();
     await this.guarded('Failed to enforce the quota level on the sfu', () => this.enforceLevel());
     return result;
+  }
+
+  private async settleCloses(): Promise<void> {
+    await this.guarded('Failed to retry sfu closes', () => this.retryCloses());
+    await this.guarded('Failed to record sfu overruns', () => this.recordOverruns());
+  }
+
+  private async exclusive<T>(idle: T, task: () => Promise<T>): Promise<T> {
+    if (this.maintaining) {
+      return idle;
+    }
+    this.maintaining = true;
+    try {
+      return await task();
+    } finally {
+      this.maintaining = false;
+    }
   }
 
   private async closeExpired(participantId: string): Promise<boolean> {
@@ -703,6 +724,18 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     if ((failed.length > 0 || this.suspects.has(session.id)) && !(await this.reconcile(session, failed))) {
       return false;
     }
+    return this.closeIfDone(session.id);
+  }
+
+  private async closeLeftoverSession(sessionId: string): Promise<boolean> {
+    const session = await this.repository.findSession(sessionId);
+    if (!session || session.closedAt !== null) {
+      return true;
+    }
+    if (!(await this.reconcile(session, await this.repository.openTracks(session.id)))) {
+      return false;
+    }
+    await this.forceCloseTracks(session.id, await this.repository.openTracks(session.id));
     return this.closeIfDone(session.id);
   }
 

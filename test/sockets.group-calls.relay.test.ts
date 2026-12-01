@@ -186,6 +186,48 @@ describe('group call direct signalling', () => {
     expect(againSignals).toHaveLength(0);
   });
 
+  it('keeps queued signals when the resuming socket drops before they are replayed', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    bob.client.disconnect();
+    await settle();
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'queued' });
+    await settle();
+    const dropped = await tab(h, bob);
+    const getRoomById = h.roomService.getRoomById.bind(h.roomService);
+    const roomRead = vi.spyOn(h.roomService, 'getRoomById').mockImplementationOnce(async (roomId) => {
+      dropped.disconnect();
+      await settle();
+      return getRoomById(roomId);
+    });
+    dropped.emit('group-call:sync', { device: bob.device });
+    await vi.waitFor(() => expect(roomRead).toHaveBeenCalled());
+    await settle(300);
+
+    const returned = await tab(h, bob);
+    const signals = collectEvents(returned, 'group-call:signal');
+    returned.emit('group-call:sync', { device: bob.device });
+    await vi.waitFor(() => expect(signals).toEqual([{ callId, from: alice.id, envelope: 'queued' }]));
+  });
+
+  it('forgets queued signals on a device transfer even when the epoch bump fails', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    bob.client.disconnect();
+    await settle();
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'queued' });
+    await settle();
+    vi.spyOn(h.groupCallRepository, 'bumpEpoch').mockRejectedValueOnce(new Error('db hiccup'));
+    const other = await tab(h, bob);
+    const device = newDevice();
+    await errorOf(other, 'group-call:join', { callId, device });
+
+    const signals = collectEvents(other, 'group-call:signal');
+    const state = waitForEvent(other, 'group-call:state');
+    other.emit('group-call:sync', { device });
+    await state;
+    await settle();
+    expect(signals).toEqual([]);
+  });
+
   it('refuses oversized envelopes and limits signals per call', async () => {
     const { alice, bob, callId } = await directCall();
     const huge = { callId, to: bob.id, envelope: 'a'.repeat(MAX_ENVELOPE_LENGTH + 1) };

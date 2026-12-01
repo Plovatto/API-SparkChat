@@ -149,6 +149,7 @@ export function registerSocketHandlers(io: AppServer, deps: SocketDeps): void {
       shouldResetInsteadOfDelete: (room) => aiService.isAssistantRoom(room),
       onUserBlocked: ({ userId, blockedUserId }) => {
         deps.callService.endCallsBetween(userId, blockedUserId).catch(logHookFailure('onUserBlocked'));
+        deps.groupCallService.onUserBlocked(userId, blockedUserId).catch(logHookFailure('onUserBlocked'));
       },
       onMemberRemoved: ({ roomId, userId }) => {
         deps.groupCallService.onRoomMemberRemoved(roomId, userId).catch(logHookFailure('onMemberRemoved'));

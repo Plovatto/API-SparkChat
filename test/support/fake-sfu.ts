@@ -25,6 +25,7 @@ export class FakeSfu implements SfuProvider {
   readonly failingCloseMids = new Set<string>();
   readonly droppedSessions = new Set<string>();
   readonly missingSessions = new Map<string, number>();
+  readonly sessionReads: string[] = [];
   closesFail = false;
   private readonly active = new Map<string, Map<string, 'local' | 'remote'>>();
   private readonly lateFailures = new Set<Operation>();
@@ -63,6 +64,14 @@ export class FakeSfu implements SfuProvider {
 
   failAfterApplying(operation: Operation): void {
     this.lateFailures.add(operation);
+  }
+
+  seedActive(sessionId: string, mids: string[], location: 'local' | 'remote' = 'local'): void {
+    const tracks = this.active.get(sessionId) ?? new Map<string, 'local' | 'remote'>();
+    this.active.set(sessionId, tracks);
+    for (const mid of mids) {
+      tracks.set(mid, location);
+    }
   }
 
   activeMids(sessionId: string): string[] {
@@ -119,6 +128,7 @@ export class FakeSfu implements SfuProvider {
   }
 
   async getSession(sessionId: string): Promise<SfuSessionTrack[]> {
+    this.sessionReads.push(sessionId);
     await this.enter('getSession');
     const missing = this.missingSessions.get(sessionId);
     if (missing !== undefined) {

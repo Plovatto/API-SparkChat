@@ -503,14 +503,40 @@ export class GroupCallService {
     }
   }
 
-  startMaintenance(): () => void {
+  startMaintenance(options: { untilClean?: boolean } = {}): () => void {
     const timer = setInterval(() => {
-      this.runMaintenance().catch((err: unknown) => {
-        logger.error({ err }, 'Group call maintenance failed');
-      });
+      this.runMaintenance()
+        .then(async () => {
+          if (options.untilClean && !(await this.hasLeftovers())) {
+            clearInterval(timer);
+          }
+        })
+        .catch((err: unknown) => {
+          logger.error({ err }, 'Group call maintenance failed');
+        });
     }, MAINTENANCE_INTERVAL_MS);
     timer.unref();
     return () => clearInterval(timer);
+  }
+
+  async closeLeftovers(): Promise<{ pendingCloses: number }> {
+    const nowMs = this.now();
+    await this.repository.closeAllLive('server-restart', new Date(nowMs).toISOString(), nowMs);
+    this.budget.invalidate();
+    const pendingCloses = (await this.repository.unclosedSessions()).length;
+    void this.guardedMaintenance('credentials', () => this.sweepCredentials());
+    const media = this.media;
+    if (media && pendingCloses > 0) {
+      void this.guardedMaintenance('leftover media', () => media.closeLeftovers());
+    }
+    return { pendingCloses };
+  }
+
+  async hasLeftovers(): Promise<boolean> {
+    if (this.media && (await this.repository.hasOverdueCloses(this.now()))) {
+      return true;
+    }
+    return (await this.repository.findDepartedWithCredentials(1)).length > 0;
   }
 
   private async maintainCall(callId: string): Promise<void> {
@@ -559,6 +585,10 @@ export class GroupCallService {
 
   private async maintainMedia(): Promise<void> {
     if (!this.media) {
+      return;
+    }
+    if (!this.isEnabled()) {
+      await this.media.maintainLeftovers();
       return;
     }
     const liveCalls: MaintainedCall[] = [];
@@ -955,10 +985,10 @@ export class GroupCallService {
     if (!(await this.repository.rebindDevice(participant.id, device, authSessionId, nowMs))) {
       throw AppError.of('groupCall.notParticipant');
     }
+    this.forgetRelays(call.id);
     this.bind(participant.id, actor.socketId, nowMs);
     this.mediaStates.delete(participant.id);
     await this.repository.bumpEpoch(call.id);
-    this.forgetRelays(call.id);
     if (previous !== undefined && previous !== actor.socketId) {
       this.io.to(previous).emit('group-call:transferred', { callId: call.id });
     }
@@ -1214,9 +1244,11 @@ export class GroupCallService {
       return;
     }
     const senders = new Set(userIdsOf(members));
-    for (const queued of this.signalQueue.take(call.id, participant.id, this.now())) {
-      if (senders.has(queued.from)) {
-        this.io.to(socketId).emit('group-call:signal', queued);
+    if (this.isConnected(socketId)) {
+      for (const queued of this.signalQueue.take(call.id, participant.id, this.now())) {
+        if (senders.has(queued.from)) {
+          this.io.to(socketId).emit('group-call:signal', queued);
+        }
       }
     }
     for (const key of this.relayedKeys.latestFor(call.id, participant.id, call.epoch)) {

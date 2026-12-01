@@ -4,6 +4,7 @@ import { groupCallInvites } from '@/database/schema.js';
 import type { CallEndReason, CallState } from '@/modules/calls/call.types.js';
 import type { GroupCallIncomingPayload } from '@/modules/group-calls/group-call.events.js';
 import {
+  ENVELOPE,
   GB,
   clock,
   closeScenario,
@@ -15,7 +16,8 @@ import {
   media,
   member,
   meterAt,
-  newCallId,
+  oneToOne,
+  privateRoom,
   setup,
   start,
   stateOf,
@@ -30,39 +32,12 @@ afterEach(() => {
   return closeScenario();
 });
 
-const ENVELOPE = 'opaque-envelope';
 const LIVE_STATES: CallState[] = ['accepted', 'active'];
 
 interface InviteUpdate {
   callId: string;
   inviteeId: string;
   outcome: string;
-}
-
-async function privateRoom(h: Harness, first: Member, second: Member): Promise<string> {
-  const room = await h.roomService.createPrivateRoom(first.id, second.id);
-  await h.roomService.makeVisibleForAll(room, new Date(clock.now).toISOString());
-  return room.id;
-}
-
-async function beat(user: Member, callId: string, groups: boolean): Promise<void> {
-  user.client.emit('call:heartbeat', { callId, device: user.device, ...(groups ? { groups: true } : {}) });
-  const synced = waitForEvent(user.client, 'call:state');
-  user.client.emit('call:sync', { callId, device: user.device });
-  await synced;
-}
-
-async function oneToOne(caller: Member, callee: Member, roomId: string, groups = { caller: true, callee: true }): Promise<string> {
-  const callId = newCallId();
-  const incoming = waitForEvent(callee.client, 'call:incoming');
-  caller.client.emit('call:start', { callId, roomId, kind: 'video', envelope: ENVELOPE, device: caller.device });
-  await incoming;
-  const accepted = waitForEvent(caller.client, 'call:accepted');
-  callee.client.emit('call:accept', { callId, envelope: ENVELOPE, device: callee.device });
-  await accepted;
-  await beat(caller, callId, groups.caller);
-  await beat(callee, callId, groups.callee);
-  return callId;
 }
 
 function inviteOf(inviter: Member, callId: string, invitee: Member) {
@@ -363,6 +338,17 @@ describe('upgrading a live 1:1 call', () => {
     await join(erin, roomCallId);
     await h.groupCallService.onUserBlocked(dave.id, erin.id);
     expect((await liveRows(h, roomCallId)).map((row) => row.userId).sort()).toEqual([dave.id, erin.id].sort());
+  });
+
+  it('makes the blocker leave a private call when the block arrives over the socket', async () => {
+    const h = await setup();
+    const { alice, bob, roomAB, callId } = await upgraded(h);
+    const left = waitForEvent(alice.client, 'group-call:left');
+
+    alice.client.emit('user:block', { roomId: roomAB, blockedUserId: bob.id });
+
+    expect(await left).toEqual({ callId, reason: 'blocked' });
+    expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(alice.id);
   });
 });
 

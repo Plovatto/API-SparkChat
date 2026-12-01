@@ -94,7 +94,7 @@ Files follow the same path: the browser encrypts them, uploads the ciphertext to
     <td width="50%" valign="top">
       <p><img alt="" src="./.github/assets/icons/realtime.svg" width="40" height="40"><br><strong>Real time</strong><br>142 typed Socket.IO events for messages, presence, typing and recording indicators, and read receipts, with session recovery after short disconnections.</p>
       <br>
-      <p><img alt="" src="./.github/assets/icons/calls.svg" width="40" height="40"><br><strong>Call signaling</strong><br>Voice and video calls with signed signaling, Cloudflare TURN credentials, call transfer between devices, and Web Push for incoming calls.</p>
+      <p><img alt="" src="./.github/assets/icons/calls.svg" width="40" height="40"><br><strong>Call signaling</strong><br>Voice and video calls with signed signaling, Cloudflare TURN credentials, call transfer between devices, and Web Push for incoming calls. Group calls of up to 8 people over the Cloudflare SFU, behind a flag.</p>
       <br>
       <p><img alt="" src="./.github/assets/icons/media.svg" width="40" height="40"><br><strong>Encrypted media</strong><br>Photos, voice messages, files, avatars, and GIFs stored on Cloudflare R2 as ciphertext, with size limits, a storage quota, and byte checks for anything unencrypted.</p>
     </td>
@@ -268,7 +268,9 @@ Variables are read from `.env` and validated with Zod on startup, so the API ref
 | `PASSWORD_SCRYPT_COST`                                                        | `65536`                 | scrypt cost, a power of two up to `131072`                    |
 | `PASSWORD_LENGTH_DECLARATION_REQUIRED`                                        | `false`                 | Requires clients to declare the password length on sign-up    |
 | `CLOUDFLARE_TURN_KEY_ID`, `CLOUDFLARE_TURN_API_TOKEN`                         |                         | TURN relay for calls. Set both or neither                     |
-| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ANALYTICS_API_TOKEN`                     |                         | Required for TURN relay: reads the measured usage. Set both or neither |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ANALYTICS_API_TOKEN`                     |                         | Required for TURN relay and group calls: reads the measured usage. Set both or neither |
+| `GROUP_CALLS_ENABLED`                                                         | `false`                 | Turns on group calls in rooms of up to 8 people               |
+| `CLOUDFLARE_SFU_APP_ID`, `CLOUDFLARE_SFU_APP_SECRET`                          |                         | Cloudflare Realtime SFU app for group calls. Set both or neither |
 | `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, `WEB_PUSH_SUBJECT` |                         | Web Push notifications. Set all three or none                 |
 | `KLIPY_API_KEY`                                                               |                         | Turns on the GIF gallery                                      |
 | `GIF_PROVIDER`                                                                | `klipy`                 | `klipy`, or `fake` for local tests                            |
@@ -281,6 +283,7 @@ Variables are read from `.env` and validated with Zod on startup, so the API ref
 
 - **TURN.** `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN` turn on Cloudflare Realtime TURN credentials for voice and video calls. Without them, calls only use STUN and no relay is available.
 - **Free-tier guard.** A relay credential is only issued while the usage Cloudflare measured over the last 31 days, plus the worst case of every credential that has not expired, stays under 900 GB of the 1,000 GB included. It needs the analytics pair (token permission: Account Analytics read): without it, or when the measurement cannot be read for ten minutes, relay is refused and direct calls keep working. This guard is the only cap, because Cloudflare does not stop Realtime usage by itself.
+- **Group calls.** `GROUP_CALLS_ENABLED=true` turns on group calls in rooms of up to 8 people. Two people talk directly, with the same TURN rules as 1:1 calls, and a third person moves the call to the Cloudflare Realtime SFU. It needs the SFU pair (`CLOUDFLARE_SFU_APP_ID` and `CLOUDFLARE_SFU_APP_SECRET`) and the analytics pair: without any of them, group calls stay off and the API logs which variables are missing. Each SFU participant holds a 5-minute lease counted at the worst case (8 Mbit/s per video track and 512 kbit/s per audio track) against the same 900 GB guard. Cameras send two simulcast layers (720p and 360p for up to 4 people, 360p and 180p for 5 to 8), and from 60% of the free tier everyone receives the low one; from 85%, no new SFU call opens, but people can still join one; at 90%, SFU calls end and 2-person calls continue directly. Calls never drop to audio only. On startup, group calls left by the previous run end with `server-restart`, their TURN credentials are revoked, and every SFU session still open is read and closed in the background, even with the flag off, as long as the SFU pair is set; 1:1 calls in progress are not touched. Turn the flag on only after the client with group calls is deployed.
 - **Web Push.** `WEB_PUSH_VAPID_PUBLIC_KEY`, `WEB_PUSH_VAPID_PRIVATE_KEY`, and `WEB_PUSH_SUBJECT` turn on notifications while the app is closed (incoming call, call ended, and new message). Without them, the feature is off: `push:config` answers `{ enabled: false, publicKey: null }`, `push:subscribe` is refused, and nothing is sent. The keys are a P-256 VAPID pair in base64url (`npx web-push generate-vapid-keys`), and the subject is a `mailto:` address or an `https:` contact URL. Notifications carry only opaque ids (`callId`, `roomId`), never names, content, or keys, and are only sent to known push services.
 - **GIFs.** `KLIPY_API_KEY` turns on the GIF gallery with the KLIPY API. Without it, `GET /api/gifs/status` answers `enabled: false`. `GIF_PROVIDER=fake` is a deterministic provider for tests and local end-to-end runs, and the API refuses to start with it when `NODE_ENV=production`.
 
@@ -352,6 +355,7 @@ src/
 │   ├── avatars/       # Encrypted profile and group photos
 │   ├── calls/         # Call signaling, TURN credentials, transfers, and limits
 │   ├── gifs/          # GIF gallery (KLIPY provider, fake provider, thumbnail proxy)
+│   ├── group-calls/   # Group calls in rooms (direct and SFU topologies, leases, and boot cleanup)
 │   ├── link-preview/  # Link previews (SSRF-guarded fetch, cache, and image proxy)
 │   ├── messages/      # Messages, uploads, presence, typing, and recording
 │   ├── push/          # Web Push subscriptions and delivery

@@ -102,10 +102,8 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
   const groupCallRepository = new GroupCallRepository(services.db);
   const groupsEnabled = options.groups?.enabled ?? false;
   const groupSfu = new FakeSfu();
-  const groupMedia = groupsEnabled
-    ? new RecordingGroupCallMedia(groupCallRepository, groupSfu, new RecordingSfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, { now: clock })
-    : null;
-  const groupBridge = options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupMedia !== null);
+  const groupMedia = new RecordingGroupCallMedia(groupCallRepository, groupSfu, new RecordingSfuLeases(realtimeQuota, callBudget, groupCallRepository, clock), callBudget, { now: clock });
+  const groupBridge = options.calls?.groups ? options.calls.groups(services.db) : createGroupCallBridge(groupCallRepository, groupsEnabled);
   const callService = new CallService(
     io,
     callRepository,

@@ -21,6 +21,7 @@ export interface Member {
 }
 
 export const GB = 1e9;
+export const ENVELOPE = 'opaque-envelope';
 export const START = Date.UTC(2026, 5, 15, 12, 0, 0);
 export const clock = { now: START };
 let measured = 0;
@@ -51,9 +52,6 @@ export async function setup(options: { enabled?: boolean; turnProvider?: TurnPro
 }
 
 export function media(h: Harness) {
-  if (!h.groupMedia) {
-    throw new Error('group media is off');
-  }
   return h.groupMedia;
 }
 
@@ -170,4 +168,30 @@ export async function beat(h: Harness, user: Member, callId: string, relayed?: b
   await vi.waitFor(() => expect(touched).toHaveBeenCalled());
   touched.mockRestore();
   await settle();
+}
+
+export async function privateRoom(h: Harness, first: Member, second: Member): Promise<string> {
+  const room = await h.roomService.createPrivateRoom(first.id, second.id);
+  await h.roomService.makeVisibleForAll(room, new Date(clock.now).toISOString());
+  return room.id;
+}
+
+async function oneToOneBeat(user: Member, callId: string, groups: boolean): Promise<void> {
+  user.client.emit('call:heartbeat', { callId, device: user.device, ...(groups ? { groups: true } : {}) });
+  const synced = waitForEvent(user.client, 'call:state');
+  user.client.emit('call:sync', { callId, device: user.device });
+  await synced;
+}
+
+export async function oneToOne(caller: Member, callee: Member, roomId: string, groups = { caller: true, callee: true }): Promise<string> {
+  const callId = newCallId();
+  const incoming = waitForEvent(callee.client, 'call:incoming');
+  caller.client.emit('call:start', { callId, roomId, kind: 'video', envelope: ENVELOPE, device: caller.device });
+  await incoming;
+  const accepted = waitForEvent(caller.client, 'call:accepted');
+  callee.client.emit('call:accept', { callId, envelope: ENVELOPE, device: callee.device });
+  await accepted;
+  await oneToOneBeat(caller, callId, groups.caller);
+  await oneToOneBeat(callee, callId, groups.callee);
+  return callId;
 }

@@ -153,4 +153,6 @@ export interface GroupCallMediaControl {
   closeParticipant(participant: GroupParticipantRecord, options: { tail: boolean }): Promise<void>;
   closeCall(callId: string): Promise<void>;
   runMaintenance(liveCalls: MaintainedCall[], options?: { serialize?: CallSerializer }): Promise<MediaMaintenanceResult>;
+  closeLeftovers(): Promise<void>;
+  maintainLeftovers(): Promise<void>;
 }
