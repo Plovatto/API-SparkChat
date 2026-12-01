@@ -407,6 +407,9 @@ export const groupCallSfuSessions = sqliteTable(
   (table) => [
     index('group_call_sfu_sessions_call_id_idx').on(table.callId),
     index('group_call_sfu_sessions_user_id_idx').on(table.userId),
+    index('group_call_sfu_sessions_close_requested_idx')
+      .on(table.closeRequestedAt)
+      .where(sql`${table.closedAt} IS NULL`),
   ],
 );
 

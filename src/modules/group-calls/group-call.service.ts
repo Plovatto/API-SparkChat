@@ -43,6 +43,7 @@ import { leaseInForce, leaseOf, type GroupCallRepository } from './group-call.re
 import { INITIAL_TOPOLOGY, stepTopology, type TopologyEvent, type TopologyState } from './group-call.topology.js';
 import {
   ALONE_TIMEOUT_MS,
+  GROUP_CALL_AVAILABILITY_CACHE_MS,
   GROUP_HEARTBEAT_LIVENESS_MS,
   MAX_GROUP_CALL_PARTICIPANTS,
   MAX_RINGING_ROOM_MEMBERS,
@@ -109,7 +110,8 @@ export class GroupCallService {
   private readonly sfuSince = new Map<string, number>();
   private readonly incoming = new Map<string, GroupCallIncomingPayload>();
   private maintaining = false;
-  private announcedAvailability: boolean | null = null;
+  private publishedAvailability: { available: boolean; atMs: number } | null = null;
+  private refreshingAvailability: Promise<boolean> | null = null;
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly push: CallPushNotifier | null;
@@ -141,13 +143,32 @@ export class GroupCallService {
     return !(await this.repository.hasOverdueCloses(this.now() - SFU_CLOSE_GRACE_MS));
   }
 
-  async availability(): Promise<boolean> {
+  availability(): Promise<boolean> {
+    const published = this.publishedAvailability;
+    if (published && this.now() - published.atMs < GROUP_CALL_AVAILABILITY_CACHE_MS) {
+      return Promise.resolve(published.available);
+    }
+    this.refreshingAvailability ??= this.publishAvailability().finally(() => {
+      this.refreshingAvailability = null;
+    });
+    return this.refreshingAvailability;
+  }
+
+  private async publishAvailability(): Promise<boolean> {
+    let available = false;
     try {
-      return await this.available();
+      available = await this.available();
     } catch (err) {
       logger.error({ err }, 'Group call availability check failed');
-      return false;
     }
+    const previous = this.publishedAvailability;
+    this.publishedAvailability = { available, atMs: this.now() };
+    if (previous && previous.available !== available) {
+      for (const socket of listSignedInSockets(this.io)) {
+        socket.emit('group-call:availability', { available });
+      }
+    }
+    return available;
   }
 
   async start(actor: CallActor, input: { callId: string; roomId: string; kind: CallKind; device: string }): Promise<void> {
@@ -473,19 +494,9 @@ export class GroupCallService {
     await this.guardedMaintenance('media', () => this.maintainMedia());
     await this.guardedMaintenance('invites', () => this.expireRingingInvites());
     await this.guardedMaintenance('credentials', () => this.sweepCredentials());
-    await this.guardedMaintenance('availability', () => this.announceAvailability());
-  }
-
-  private async announceAvailability(): Promise<void> {
-    const available = await this.availability();
-    const previous = this.announcedAvailability;
-    this.announcedAvailability = available;
-    if (previous === null || previous === available) {
-      return;
-    }
-    for (const socket of listSignedInSockets(this.io)) {
-      socket.emit('group-call:availability', { available });
-    }
+    await this.guardedMaintenance('availability', async () => {
+      await this.availability();
+    });
   }
 
   private async maintainCalls(): Promise<void> {

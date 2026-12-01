@@ -552,6 +552,14 @@ describe('group call media review fixes', () => {
     expect((await s.sessionRow(second))?.closedAt).toBe(s.clock.now);
   });
 
+  it('does not spend the restart slot on a restart refused at the hard stop', async () => {
+    const s = await setup();
+    const first = (await s.media.openSession(s.actor('alice'))).sessionId;
+    vi.spyOn(s.budget, 'snapshot').mockResolvedValueOnce({ ...(await s.budget.snapshot()), level: 'exhausted' });
+    await expect(s.media.openSession(s.actor('alice'), { restart: true })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
+    expect((await s.media.openSession(s.actor('alice'), { restart: true })).sessionId).not.toBe(first);
+  });
+
   it('restarts without an old session and needs a lease to restart', async () => {
     const s = await setup();
     expect(await s.media.openSession(s.actor('alice'), { restart: true })).toEqual({ sessionId: 'sfu-session-1' });

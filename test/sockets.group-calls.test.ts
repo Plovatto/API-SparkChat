@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallParticipants } from '@/database/schema.js';
 import { listSocketEvents } from '@/docs/socket-registry.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
+import { GROUP_CALL_AVAILABILITY_CACHE_MS } from '@/modules/group-calls/group-call.types.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
 import {
   beat,
@@ -420,9 +421,61 @@ describe('group call availability', () => {
     expect(await availabilityOf(alice.client)).toEqual({ available: false });
     overdue.mockRestore();
 
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
     vi.spyOn(h.callBudget, 'snapshot').mockResolvedValueOnce({ ...(await h.callBudget.snapshot()), healthy: false });
     expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
     expect(await availabilityOf(alice.client)).toEqual({ available: true });
+  });
+
+  it('pushes the recovery to a client whose answer said unavailable between two available sweeps', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    await h.groupCallService.runMaintenance();
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
+    vi.spyOn(h.groupCallRepository, 'hasOverdueCloses').mockResolvedValueOnce(true);
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    await settle();
+    const pushed = collectEvents(alice.client, 'group-call:availability');
+
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
+    await h.groupCallService.runMaintenance();
+    await settle();
+    expect(pushed).toEqual([{ available: true }]);
+  });
+
+  it('pushes the recovery to a client that asked before the first sweep after boot', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    vi.spyOn(h.groupCallRepository, 'hasOverdueCloses').mockResolvedValueOnce(true);
+    expect(await availabilityOf(alice.client)).toEqual({ available: false });
+    const pushed = collectEvents(alice.client, 'group-call:availability');
+
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
+    await h.groupCallService.runMaintenance();
+    await settle();
+    expect(pushed).toEqual([{ available: true }]);
+  });
+
+  it('serves queries and idle sweeps from a short-lived value but never admission', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const overdue = vi.spyOn(h.groupCallRepository, 'hasOverdueCloses');
+    expect(await availabilityOf(alice.client)).toEqual({ available: true });
+    expect(await availabilityOf(bob.client)).toEqual({ available: true });
+    await h.groupCallService.runMaintenance();
+    expect(overdue).toHaveBeenCalledTimes(1);
+
+    overdue.mockResolvedValueOnce(true);
+    const error = await errorOf(alice.client, 'group-call:start', { callId: newCallId(), roomId, kind: 'voice', device: alice.device });
+    expect(error.code).toBe('groupCall.unavailable');
+    expect(overdue).toHaveBeenCalledTimes(2);
+    expect(await availabilityOf(alice.client)).toEqual({ available: true });
+
+    clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
+    await h.groupCallService.runMaintenance();
+    expect(overdue).toHaveBeenCalledTimes(3);
   });
 
   it('fails closed when the check itself fails', async () => {

@@ -151,11 +151,9 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       if (open && !input.restart) {
         return { sessionId: open.id };
       }
-      if (open) {
-        this.takeRestartSlot(participant.id);
-      }
       await this.requireBelowHardStop();
       if (open) {
+        this.takeRestartSlot(participant.id);
         await this.closeSession(open);
       }
       const sessionId = await this.provider(() => this.sfu.newSession());
