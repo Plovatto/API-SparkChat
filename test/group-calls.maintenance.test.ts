@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { realtimeCommitments } from '@/database/schema.js';
 import { ANALYTICS_LAG_MS, RING_TIMEOUT_MS } from '@/modules/calls/index.js';
 import { leaseOf } from '@/modules/group-calls/group-call.repository.js';
-import { ALONE_TIMEOUT_MS, GROUP_HEARTBEAT_LIVENESS_MS, type CallSerializer, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
+import { GROUP_HEARTBEAT_LIVENESS_MS, type CallSerializer, type GroupParticipantRecord } from '@/modules/group-calls/group-call.types.js';
 import {
   commitmentBytes,
   coverageFor,
@@ -717,18 +717,14 @@ describe('group call maintenance in the service', () => {
     }
   });
 
-  it('leaves the sfu on the next tick when the switch to direct could not be stored', async () => {
+  it('ends the call at once and closes its sfu session when the second to last person leaves during the switch to direct', async () => {
     const { h, alice, bob, callId } = await migrating();
     const session = await sessionFor(h, callId, alice.id);
-    vi.spyOn(h.groupCallRepository, 'returnToDirect').mockRejectedValueOnce(new Error('db hiccup'));
     await leave(bob, callId);
-    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ topology: 'to-direct' });
 
-    await h.groupCallService.runMaintenance();
-
-    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ topology: 'direct' });
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'alone' });
+    expect(await liveRows(h, callId)).toEqual([]);
     expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
-    expect((await liveRows(h, callId)).map((row) => row.leaseExpiresAt)).toEqual([null]);
   });
 
   it('still runs the hard stop when the live calls cannot be listed for media maintenance', async () => {
@@ -785,7 +781,7 @@ describe('group call maintenance in the service', () => {
     await first;
   });
 
-  it('stops renewing on a stale meter and removes participants until the last one is alone on direct', async () => {
+  it('stops renewing on a stale meter and removes participants until the call ends because one is left', async () => {
     const { h, alice, bob, carol, callId } = await sfuCall();
     const session = await sessionFor(h, callId, alice.id);
     staleMeter(h.realtimeQuota);
@@ -802,14 +798,8 @@ describe('group call maintenance in the service', () => {
     await h.groupCallService.runMaintenance();
 
     expect(h.groupSfu.forceClosed(session)).toEqual(['0']);
-    const remaining = await liveRows(h, callId);
-    expect(remaining).toHaveLength(1);
-    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'active', topology: 'direct' });
-    expect(remaining.map((row) => row.leaseExpiresAt)).toEqual([null]);
-
-    clock.now += ALONE_TIMEOUT_MS;
-    await h.groupCallService.runMaintenance();
-    expect((await h.groupCallRepository.findById(callId))?.endReason).toBe('alone');
+    expect(await liveRows(h, callId)).toEqual([]);
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'alone' });
   });
 
   it('closes the sfu after a successful return to direct and stops renewing', async () => {

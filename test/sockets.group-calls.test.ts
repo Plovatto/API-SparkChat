@@ -249,10 +249,11 @@ describe('group call lifecycle', () => {
     await h.groupCallService.runMaintenance();
     const leftReason = (await left).reason;
     expect(leftReason).toBe('connection-lost');
-    expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id]);
+    expect(await liveRows(h, callId)).toEqual([]);
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'alone' });
   });
 
-  it('ends the call as completed when the last participant leaves and revokes their turn credentials', async () => {
+  it('ends the call at once when one person is left, completes it when the last one leaves and revokes their turn credentials', async () => {
     const revoked: string[] = [];
     const turnProvider: TurnProvider = {
       generate: () => Promise.reject(new Error('unused')),
@@ -274,12 +275,16 @@ describe('group call lifecycle', () => {
     expect(revoked).toEqual(['bob-turn']);
     expect(media(h).closed(bob.id, false)).toBe(true);
 
-    const aliceLeft = waitForEvent(alice.client, 'group-call:left');
-    alice.client.emit('group-call:leave', { callId });
-    await aliceLeft;
     await settle();
-    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'completed' });
+    expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'ended', endReason: 'alone' });
     expect(await stateOf(alice)).toBeNull();
+
+    const solo = await start(alice, roomId);
+    const soloLeft = waitForEvent(alice.client, 'group-call:left');
+    alice.client.emit('group-call:leave', { callId: solo });
+    await soloLeft;
+    await settle();
+    expect(await h.groupCallRepository.findById(solo)).toMatchObject({ state: 'ended', endReason: 'completed' });
   });
 
   it('refuses the third join and stays direct when sfu leases are refused', async () => {

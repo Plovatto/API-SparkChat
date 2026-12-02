@@ -59,15 +59,15 @@ describe('group call topology', () => {
     });
   });
 
-  it('waits 30 s before migrating back to direct', () => {
+  it('waits 10 s before migrating back to direct', () => {
     const s = step(sfu, participants(['a', 'b'], 0)).state;
-    expect(step(s, tick(['a', 'b'], 29_999)).state.topology).toBe('sfu');
-    expect(step(s, tick(['a', 'b'], 30_000)).state).toEqual(toDirectAt(30_000));
+    expect(step(s, tick(['a', 'b'], 9_999)).state.topology).toBe('sfu');
+    expect(step(s, tick(['a', 'b'], 10_000)).state).toEqual(toDirectAt(10_000));
   });
 
   it('keeps the first return deadline across later membership events', () => {
     const s = step(sfu, participants(['a', 'b'], 0)).state;
-    expect(step(s, participants(['a', 'b'], 40_000))).toMatchObject({ state: { topology: 'sfu', directAt: 30_000 }, changed: false });
+    expect(step(s, participants(['a', 'b'], 5_000))).toMatchObject({ state: { topology: 'sfu', directAt: 10_000 }, changed: false });
   });
 
   it('cancels the pending return when a third joins again', () => {
@@ -100,7 +100,7 @@ describe('group call topology', () => {
 
   it('restarts the return countdown when membership changes during a migration', () => {
     expect(step(toDirectAt(0, ['a']), participants(['a', 'b'], 10_000))).toEqual({
-      state: { topology: 'sfu', directAt: 40_000, migrationStartedAt: null, ready: [] },
+      state: { topology: 'sfu', directAt: 20_000, migrationStartedAt: null, ready: [] },
       changed: true,
       closeSfu: false,
       needsLeases: false,
@@ -109,7 +109,7 @@ describe('group call topology', () => {
 
   it('does not carry the readiness of a staying member across a swap', () => {
     const swapped = step(toDirectAt(0, ['a']), participants(['a', 'c'], 10_000)).state;
-    expect(swapped).toEqual({ topology: 'sfu', directAt: 40_000, migrationStartedAt: null, ready: [] });
+    expect(swapped).toEqual({ topology: 'sfu', directAt: 20_000, migrationStartedAt: null, ready: [] });
     expect(step(swapped, ready('c', ['a', 'c'], 11_000))).toMatchObject({ state: swapped, closeSfu: false });
     const migrating = step(swapped, tick(['a', 'c'], 40_000)).state;
     expect(step(migrating, ready('c', ['a', 'c'], 41_000))).toMatchObject({
