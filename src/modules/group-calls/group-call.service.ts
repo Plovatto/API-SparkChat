@@ -889,6 +889,7 @@ export class GroupCallService {
     const ringExpiresAt = new Date(ringExpiresAtMs).toISOString();
     const inviteId = randomUUID();
     if ((await this.repository.addInvites([{ id: inviteId, callId: current.id, inviterId: actor.userId, inviteeId, createdAt: nowIso, expiresAt: ringExpiresAt }])) === 0) {
+      emitToUser(this.io, actor.userId).emit('group-call:invite-update', { callId: current.id, inviteeId, outcome: 'ringing' });
       return;
     }
     const room = await this.invitableRoom(actor.userId, inviteeId, context.userIds);
@@ -1044,6 +1045,10 @@ export class GroupCallService {
       return;
     }
     if (remaining.length === 1) {
+      if ((await this.repository.ringingInvites(call.id, this.nowIso())).length === 0) {
+        await this.endCall(call.id, 'alone', options);
+        return;
+      }
       this.aloneSince.set(call.id, this.now());
     }
     await this.advanceTopology(call, { type: 'participants', active: userIdsOf(remaining), now: this.now() });
