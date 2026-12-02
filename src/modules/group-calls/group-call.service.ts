@@ -701,6 +701,9 @@ export class GroupCallService {
     if (count > MAX_GROUP_CALL_PARTICIPANTS) {
       throw AppError.of('groupCall.full');
     }
+    if (await this.callService.isBusy(actor.userId)) {
+      throw AppError.of('call.alreadyInCall');
+    }
     const participantId = randomUUID();
     const lease = count >= 3 ? await this.grantJoinLeases(call, participants, { participantId, userId: actor.userId }, count) : null;
     const nowMs = this.now();

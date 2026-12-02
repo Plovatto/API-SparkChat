@@ -1,0 +1,2 @@
+CREATE INDEX `group_call_participants_user_joined_idx` ON `group_call_participants` (`user_id`,`joined_at`);--> statement-breakpoint
+CREATE INDEX `group_call_sfu_sessions_participant_id_idx` ON `group_call_sfu_sessions` (`participant_id`);
