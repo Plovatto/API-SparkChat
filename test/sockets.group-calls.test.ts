@@ -20,6 +20,8 @@ import {
   meterAt,
   newCallId,
   newDevice,
+  oneToOne,
+  privateRoom,
   setup,
   start,
   stateOf,
@@ -295,6 +297,22 @@ describe('group call lifecycle', () => {
     expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id]);
     expect(media(h).grants.map((grant) => [grant.purpose, grant.granted])).toEqual([['open', false], ['open', false], ['open', false]]);
     expect((await liveRows(h, callId)).every((row) => row.leaseExpiresAt === null)).toBe(true);
+  });
+
+  it('refuses a third join from someone in a one to one call before reserving any quota', async () => {
+    const h = await setup();
+    const [alice, bob, carol, dave] = [await member(h, 'Alice'), await member(h, 'Bobby'), await member(h, 'Carol'), await member(h, 'Dave')];
+    const roomId = await groupOf(h, alice, [bob, carol]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    await oneToOne(carol, dave, await privateRoom(h, carol, dave));
+    const grantsBefore = media(h).grants.length;
+
+    const p = { callId, device: carol.device };
+    expect((await errorOf(carol.client, 'group-call:join', p)).code).toBe('call.alreadyInCall');
+
+    expect(media(h).grants).toHaveLength(grantsBefore);
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toEqual([alice.id, bob.id]);
   });
 
   it('moves to the sfu on the third join and lets a fourth join at 860 GB', async () => {

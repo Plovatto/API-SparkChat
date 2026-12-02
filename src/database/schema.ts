@@ -370,6 +370,7 @@ export const groupCallParticipants = sqliteTable(
       .on(table.userId)
       .where(sql`${table.leftAt} IS NULL`),
     index('group_call_participants_call_id_idx').on(table.callId),
+    index('group_call_participants_user_joined_idx').on(table.userId, table.joinedAt),
   ],
 );
 
@@ -406,6 +407,7 @@ export const groupCallSfuSessions = sqliteTable(
   },
   (table) => [
     index('group_call_sfu_sessions_call_id_idx').on(table.callId),
+    index('group_call_sfu_sessions_participant_id_idx').on(table.participantId),
     index('group_call_sfu_sessions_user_id_idx').on(table.userId),
     index('group_call_sfu_sessions_close_requested_idx')
       .on(table.closeRequestedAt)
