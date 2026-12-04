@@ -774,6 +774,17 @@ describe('usage', () => {
     expect(await repo.hasOverdueCloses(NOW)).toBe(false);
   });
 
+  it.each([
+    ['session', (closeRequestedAt: number) => addSession('s', 'a', 0, { closeRequestedAt })],
+    ['track', (closeRequestedAt: number) => addTrack('t', { closeRequestedAt })],
+  ])('stops reporting a %s close requested before the lower bound', async (_name, add) => {
+    await add(NOW);
+
+    expect(await repo.hasOverdueCloses(NOW, NOW - 1)).toBe(true);
+    expect(await repo.hasOverdueCloses(NOW, NOW)).toBe(false);
+    expect(await repo.hasOverdueCloses(NOW)).toBe(true);
+  });
+
   it('ignores open sessions and tracks nobody asked to close', async () => {
     await addSession('s', 'a', 0);
     await addTrack('t');

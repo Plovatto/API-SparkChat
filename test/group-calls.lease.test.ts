@@ -8,6 +8,7 @@ import {
   leaseBytes,
   nextLeaseWindow,
   planLease,
+  SFU_CLOSE_BLOCK_MS,
   SFU_CLOSE_GRACE_MS,
   SFU_LEASE_MS,
   SFU_RENEW_BEFORE_EXPIRY_MS,
@@ -240,7 +241,7 @@ describe('sfu leases', () => {
     sfu.overdue = true;
     meterAt(0);
     expect(await leases.grant(firstLease('join'))).toBe(false);
-    expect(usage.hasOverdueCloses).toHaveBeenLastCalledWith(clock.now - SFU_CLOSE_GRACE_MS);
+    expect(usage.hasOverdueCloses).toHaveBeenLastCalledWith(clock.now - SFU_CLOSE_GRACE_MS, clock.now - SFU_CLOSE_BLOCK_MS);
     expect(await leases.grant(firstLease('open'))).toBe(false);
     expect(await leases.grant(renewal())).toBe(true);
     expect(await leases.grant(topUp())).toBe(true);
