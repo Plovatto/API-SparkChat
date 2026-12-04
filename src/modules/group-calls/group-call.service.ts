@@ -58,7 +58,7 @@ import {
   type NewParticipant,
   type ParticipantLease,
 } from './group-call.types.js';
-import { degradeFor, SFU_CLOSE_GRACE_MS } from './sfu-lease.js';
+import { degradeFor, SFU_CLOSE_BLOCK_MS, SFU_CLOSE_GRACE_MS } from './sfu-lease.js';
 
 const MAINTENANCE_INTERVAL_MS = 2000;
 const REVOKE_SWEEP_BATCH = 50;
@@ -140,7 +140,8 @@ export class GroupCallService {
     if (!healthy || exhausted || (target === 'direct' && level === 'no-new-calls')) {
       return false;
     }
-    return !(await this.repository.hasOverdueCloses(this.now() - SFU_CLOSE_GRACE_MS));
+    const now = this.now();
+    return !(await this.repository.hasOverdueCloses(now - SFU_CLOSE_GRACE_MS, now - SFU_CLOSE_BLOCK_MS));
   }
 
   availability(): Promise<boolean> {

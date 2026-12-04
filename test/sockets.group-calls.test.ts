@@ -4,6 +4,7 @@ import { groupCallParticipants } from '@/database/schema.js';
 import { listSocketEvents } from '@/docs/socket-registry.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
 import { GROUP_CALL_AVAILABILITY_CACHE_MS } from '@/modules/group-calls/group-call.types.js';
+import { SFU_CLOSE_BLOCK_MS, SFU_CLOSE_GRACE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
 import {
   beat,
@@ -499,6 +500,14 @@ describe('group call availability', () => {
     clock.now += GROUP_CALL_AVAILABILITY_CACHE_MS;
     await h.groupCallService.runMaintenance();
     expect(overdue).toHaveBeenCalledTimes(3);
+  });
+
+  it('only lets recent overdue sfu closes block new group calls', async () => {
+    const h = await setup();
+    const alice = await member(h, 'Alice');
+    const overdue = vi.spyOn(h.groupCallRepository, 'hasOverdueCloses');
+    expect(await availabilityOf(alice.client)).toEqual({ available: true });
+    expect(overdue).toHaveBeenLastCalledWith(clock.now - SFU_CLOSE_GRACE_MS, clock.now - SFU_CLOSE_BLOCK_MS);
   });
 
   it('fails closed when the check itself fails', async () => {

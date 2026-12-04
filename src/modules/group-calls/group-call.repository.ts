@@ -430,10 +430,18 @@ export class GroupCallRepository implements SfuUsageSource {
     return rows.map(toInviteRecord);
   }
 
-  async hasOverdueCloses(beforeMs: number): Promise<boolean> {
+  async hasOverdueCloses(beforeMs: number, sinceMs?: number): Promise<boolean> {
     const counts = await Promise.all(
       [groupCallSfuSessions, groupCallTracks].map((table) =>
-        this.db.$count(table, and(isNull(table.closedAt), isNotNull(table.closeRequestedAt), lte(table.closeRequestedAt, beforeMs))),
+        this.db.$count(
+          table,
+          and(
+            isNull(table.closedAt),
+            isNotNull(table.closeRequestedAt),
+            lte(table.closeRequestedAt, beforeMs),
+            sinceMs === undefined ? undefined : gt(table.closeRequestedAt, sinceMs),
+          ),
+        ),
       ),
     );
     return counts.some((count) => count > 0);

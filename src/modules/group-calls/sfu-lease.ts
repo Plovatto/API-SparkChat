@@ -5,6 +5,7 @@ import type { GroupDegrade, ParticipantLease } from './group-call.types.js';
 export const SFU_LEASE_MS = 300_000;
 export const SFU_RENEW_BEFORE_EXPIRY_MS = 60_000;
 export const SFU_CLOSE_GRACE_MS = 120_000;
+export const SFU_CLOSE_BLOCK_MS = 15 * 60_000;
 export const AUDIO_PULL_PEAK_BYTES_PER_SECOND = 64_000;
 export const VIDEO_PULL_PEAK_BYTES_PER_SECOND = RELAY_PEAK_BYTES_PER_SECOND;
 
@@ -31,7 +32,7 @@ export interface LeaseRequest {
 
 export interface SfuUsageSource {
   sfuSecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number>;
-  hasOverdueCloses(beforeMs: number): Promise<boolean>;
+  hasOverdueCloses(beforeMs: number, sinceMs?: number): Promise<boolean>;
 }
 
 const DEGRADE_BY_LEVEL: Record<QuotaLevel, GroupDegrade> = {
@@ -147,7 +148,7 @@ export class SfuLeases {
     if (!healthy || exhausted || (purpose === 'open' && level === 'no-new-calls')) {
       return false;
     }
-    return !(await this.usage.hasOverdueCloses(current - SFU_CLOSE_GRACE_MS));
+    return !(await this.usage.hasOverdueCloses(current - SFU_CLOSE_GRACE_MS, current - SFU_CLOSE_BLOCK_MS));
   }
 
   private async recordUnclosed(userId: string, coverage: LeaseCoverage, durationMs: number): Promise<void> {
