@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '@/modules/calls/turn-credentials.js';
 import { CAMERA_RIDS, type SessionDescription } from '@/modules/group-calls/group-call.types.js';
-import { createCloudflareSfuProvider, SFU_MAX_TRACKS_PER_REQUEST, SfuHttpError } from '@/modules/group-calls/sfu-client.js';
+import { createCloudflareSfuProvider, MAINTENANCE_REQUEST_TIMEOUT_MS, SFU_MAX_TRACKS_PER_REQUEST, SfuHttpError } from '@/modules/group-calls/sfu-client.js';
 
 const BASE = 'https://rtc.live.cloudflare.com/v1';
 const APP = '0123456789abcdef0123456789abcdef';
@@ -184,6 +184,27 @@ describe('cloudflare sfu provider', () => {
     const { sfu, calls } = setup();
     expect(await sfu.closeTracks('s1', [])).toEqual({ requiresImmediateRenegotiation: false, tracks: [] });
     expect(calls).toHaveLength(0);
+  });
+
+  it('waits longer for session reads and forced closes than for live negotiation, since cloudflare answers a disconnected session slowly', async () => {
+    const timeouts: number[] = [];
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      timeouts.push(ms);
+      return timeout(ms);
+    });
+    try {
+      const { sfu, respond } = setup();
+      respond({ tracks: [] });
+      await sfu.getSession('s1');
+      await sfu.closeTracks('s1', ['0']);
+      respond({ sessionDescription: ANSWER, requiresImmediateRenegotiation: false, tracks: [] });
+      await sfu.closeTracks('s1', ['0'], OFFER);
+      expect(timeouts).toEqual([MAINTENANCE_REQUEST_TIMEOUT_MS, MAINTENANCE_REQUEST_TIMEOUT_MS, 5000]);
+      expect(MAINTENANCE_REQUEST_TIMEOUT_MS).toBeGreaterThan(10_000);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('reads the tracks of a session', async () => {

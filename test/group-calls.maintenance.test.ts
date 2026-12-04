@@ -471,6 +471,22 @@ describe('group call maintenance under a slow or failing sfu', () => {
     expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
   });
 
+  it('counts tracks as closed at once when the forced close finds the session already gone, so new group calls stay available', async () => {
+    const s = await setup();
+    const { bob, carol } = await withPublishers(s);
+    s.sfu.goneOnClose.set(bob, 410);
+    s.sfu.goneOnClose.set(carol, 404);
+
+    await s.media.closeParticipant(await s.participantOf('bob'), { tail: false });
+    await s.media.closeParticipant(await s.participantOf('carol'), { tail: false });
+
+    for (const session of [bob, carol]) {
+      expect(await s.repository.openTracks(session)).toEqual([]);
+    }
+    s.clock.now += SFU_CLOSE_GRACE_MS * 2;
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(false);
+  });
+
   it('records the added coverage when another track of the session becomes overdue within the period', async () => {
     const s = await setup();
     await withPublishers(s);

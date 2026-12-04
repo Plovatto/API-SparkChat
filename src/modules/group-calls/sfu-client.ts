@@ -6,6 +6,7 @@ import type { SessionDescription } from './group-call.types.js';
 
 const CLOUDFLARE_SFU_BASE_URL = 'https://rtc.live.cloudflare.com/v1/apps';
 const REQUEST_TIMEOUT_MS = 5000;
+export const MAINTENANCE_REQUEST_TIMEOUT_MS = 15000;
 
 export const SFU_MAX_TRACKS_PER_REQUEST = 64;
 
@@ -127,12 +128,12 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
   const authorization = { Authorization: `Bearer ${appSecret}` };
   const queue = new KeyedSerialQueue();
 
-  async function request<S extends z.ZodType>(method: 'GET' | 'POST' | 'PUT', path: string, schema: S, body?: unknown): Promise<z.output<S>> {
+  async function request<S extends z.ZodType>(method: 'GET' | 'POST' | 'PUT', path: string, schema: S, body?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<z.output<S>> {
     const response = await fetchImpl(`${sessionsUrl}${path}`, {
       method,
       headers: body === undefined ? authorization : { ...authorization, 'Content-Type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
       logger.warn({ status: response.status }, 'SFU request failed');
@@ -203,11 +204,17 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
       return queue.run(sessionId, async () => {
         let merged: SfuTracksResponse = { requiresImmediateRenegotiation: false, tracks: [] };
         for (let start = 0; start < mids.length; start += SFU_MAX_TRACKS_PER_REQUEST) {
-          const response = await request('PUT', `${sessionPath(sessionId)}/tracks/close`, tracksResponseSchema, {
-            tracks: mids.slice(start, start + SFU_MAX_TRACKS_PER_REQUEST).map((mid) => ({ mid })),
-            force: !offer,
-            ...(offer ? { sessionDescription: toSessionDescription(offer) } : {}),
-          });
+          const response = await request(
+            'PUT',
+            `${sessionPath(sessionId)}/tracks/close`,
+            tracksResponseSchema,
+            {
+              tracks: mids.slice(start, start + SFU_MAX_TRACKS_PER_REQUEST).map((mid) => ({ mid })),
+              force: !offer,
+              ...(offer ? { sessionDescription: toSessionDescription(offer) } : {}),
+            },
+            offer ? REQUEST_TIMEOUT_MS : MAINTENANCE_REQUEST_TIMEOUT_MS,
+          );
           merged = {
             ...merged,
             ...response,
@@ -220,7 +227,7 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
     },
 
     async getSession(sessionId) {
-      return (await queue.run(sessionId, () => request('GET', sessionPath(sessionId), sessionStateResponseSchema))).tracks;
+      return (await queue.run(sessionId, () => request('GET', sessionPath(sessionId), sessionStateResponseSchema, undefined, MAINTENANCE_REQUEST_TIMEOUT_MS))).tracks;
     },
   };
 }
