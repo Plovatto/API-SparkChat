@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { registerClientEvents, registerServerEvents } from '../../docs/socket-registry.js';
 import type { AppSocket } from '../../sockets/events.js';
 import { clientTempIdSchema, readClientTempId } from '../../sockets/payloads.js';
+import { runSocketHandler } from '../../sockets/socket-handler.js';
 import {
   callIdSchema,
   createSequentialHandler,
@@ -178,6 +179,13 @@ registerServerEvents(
 export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCallSocketDeps): void {
   const { groupCallService } = deps;
   const handle = createSequentialHandler(socket);
+
+  socket.on('disconnect', () => {
+    runSocketHandler(socket, 'disconnect', () => {
+      const userId = socket.data.userId;
+      return userId ? groupCallService.onSocketDisconnected(socket.id, userId) : undefined;
+    });
+  });
 
   socket.on('group-call:start', (payload) => {
     handle('group-call:start', (actor) => groupCallService.start(actor, startPayloadSchema.parse(payload)));

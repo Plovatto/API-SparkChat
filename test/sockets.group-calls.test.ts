@@ -234,6 +234,25 @@ describe('group call lifecycle', () => {
     expect(await capped).toMatchObject({ callId: long, reason: 'max-duration' });
   });
 
+  it('broadcasts live false when a participant socket disconnects and live true on resume', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    const liveOf = (state: GroupCallStatePayload) => state.participants.find((participant) => participant.userId === bob.id)?.live;
+
+    const dropped = stateWith(alice.client, (state) => liveOf(state) === false);
+    bob.client.disconnect();
+    const state = await dropped;
+    expect(ids(state)).toEqual([alice.id, bob.id]);
+
+    const restored = stateWith(alice.client, (received) => liveOf(received) === true);
+    const bobTab = await tab(h, bob);
+    bobTab.emit('group-call:sync', { device: bob.device });
+    expect(liveOf(await restored)).toBe(true);
+  });
+
   it('removes a silent disconnected participant after 180 s', async () => {
     const h = await setup();
     const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];

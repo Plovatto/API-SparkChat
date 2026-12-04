@@ -490,6 +490,22 @@ export class GroupCallService {
     });
   }
 
+  async onSocketDisconnected(socketId: string, userId: string): Promise<void> {
+    if (!this.isEnabled() || !this.holdsCall(socketId)) {
+      return;
+    }
+    const found = await this.repository.findActiveForUser(userId);
+    if (!found) {
+      return;
+    }
+    await this.queue.run(found.call.id, async () => {
+      const participant = await this.participantOf(found.call.id, userId);
+      if (participant && this.bindings.get(participant.id) === socketId) {
+        await this.broadcastState(found.call.id);
+      }
+    });
+  }
+
   async releaseSocket(socketId: string, userId: string): Promise<void> {
     if (!this.isEnabled()) {
       return;
