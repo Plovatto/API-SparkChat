@@ -25,6 +25,7 @@ export class FakeSfu implements SfuProvider {
   readonly failingCloseMids = new Set<string>();
   readonly droppedSessions = new Set<string>();
   readonly missingSessions = new Map<string, number>();
+  readonly goneOnClose = new Map<string, number>();
   readonly sessionReads: string[] = [];
   closesFail = false;
   private readonly active = new Map<string, Map<string, 'local' | 'remote'>>();
@@ -118,6 +119,10 @@ export class FakeSfu implements SfuProvider {
   async closeTracks(sessionId: string, mids: string[], offer?: SessionDescription): Promise<SfuTracksResponse> {
     await this.enter('closeTracks');
     this.closes.push({ sessionId, mids: [...mids], ...(offer ? { offer } : {}) });
+    const gone = this.goneOnClose.get(sessionId);
+    if (gone !== undefined) {
+      throw new SfuHttpError(gone);
+    }
     const results = mids.map((mid) => (this.closesFail || this.failingCloseMids.has(mid) ? { mid, errorCode: 'close_failed' } : { mid }));
     for (const result of results) {
       if (!('errorCode' in result)) {

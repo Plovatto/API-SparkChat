@@ -559,6 +559,9 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         this.suspect(session);
       }
     } catch (err) {
+      if (isSessionGone(err)) {
+        return;
+      }
       logger.error({ err, sessionId: session.id }, 'Failed to force close unrecorded sfu tracks');
       this.suspect(session);
     }
@@ -601,6 +604,13 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       await this.markResults(tracks, response.tracks);
       return true;
     } catch (err) {
+      if (isSessionGone(err)) {
+        await this.repository.markClosed(
+          tracks.map((track) => track.id),
+          this.now(),
+        );
+        return true;
+      }
       logger.warn({ err, sessionId }, 'Failed to force close sfu tracks; the close stays requested');
       return false;
     }
