@@ -6,10 +6,10 @@ const MAX_STARTS_PER_PAIR_PER_DAY = 100;
 const QUICK_CANCEL_MS = 5_000;
 const SIGNAL_WINDOW_MS = 1000;
 const MAX_SIGNALS_PER_WINDOW = 60;
-const ICE_SERVERS_COOLDOWN_MS = 10_000;
-const MAX_ICE_SERVERS_PER_USER = 10;
+const ICE_SERVERS_COOLDOWN_MS = 2_000;
+const ICE_SERVERS_BURST = 4;
 const MAX_ICE_SERVERS_PER_USER_PER_DAY = 100;
-const ICE_SERVERS_REFILL_MS = 30 * 60 * 1000;
+const ICE_SERVERS_REFILL_MS = 60_000;
 const ICE_SERVERS_RETENTION_MS = 5 * 60 * 60 * 1000;
 const CLOSED_CALL_RETENTION_MS = 60_000;
 const TRANSFER_WINDOW_MS = 60_000;
@@ -21,9 +21,9 @@ interface SignalWindow {
 }
 
 interface IceServersUsage {
-  firstAt: number;
+  tokens: number;
+  refilledAt: number;
   lastAt: number;
-  count: number;
 }
 
 export class CallRateLimiter {
@@ -106,26 +106,21 @@ export class CallRateLimiter {
       return false;
     }
     const key = `${callId}:${userId}`;
-    if (socketId !== undefined && this.iceBypass.get(key) === socketId) {
-      this.iceBypass.delete(key);
-      const usage = this.iceServers.get(key);
-      this.iceServers.set(key, { firstAt: usage?.firstAt ?? this.now(), lastAt: this.now(), count: usage?.count ?? 1 });
-      return true;
-    }
     const current = this.now();
-    const usage = this.iceServers.get(key);
     const daily = (this.dailyIceServers.get(userId) ?? []).filter((timestamp) => timestamp > current - DAY_MS);
-    if (daily.length >= MAX_ICE_SERVERS_PER_USER_PER_DAY) {
-      this.dailyIceServers.set(userId, daily);
-      return false;
-    }
-    const allowance = usage ? MAX_ICE_SERVERS_PER_USER + Math.floor((current - usage.firstAt) / ICE_SERVERS_REFILL_MS) : MAX_ICE_SERVERS_PER_USER;
-    if (usage && (current - usage.lastAt < ICE_SERVERS_COOLDOWN_MS || usage.count >= allowance)) {
-      return false;
-    }
-    this.iceServers.set(key, { firstAt: usage?.firstAt ?? current, lastAt: current, count: (usage?.count ?? 0) + 1 });
-    daily.push(current);
     this.dailyIceServers.set(userId, daily);
+    if (daily.length >= MAX_ICE_SERVERS_PER_USER_PER_DAY) {
+      return false;
+    }
+    const usage = refillIceServers(this.iceServers.get(key), current);
+    const bypass = socketId !== undefined && this.iceBypass.get(key) === socketId;
+    if (bypass) {
+      this.iceBypass.delete(key);
+    } else if (current - usage.lastAt < ICE_SERVERS_COOLDOWN_MS || usage.tokens < 1) {
+      return false;
+    }
+    this.iceServers.set(key, { ...usage, tokens: bypass ? usage.tokens : usage.tokens - 1, lastAt: current });
+    daily.push(current);
     return true;
   }
 
@@ -209,6 +204,18 @@ export class CallRateLimiter {
     const expiresAt = this.closed.get(callId);
     return expiresAt !== undefined && expiresAt > this.now();
   }
+}
+
+function refillIceServers(usage: IceServersUsage | undefined, current: number): IceServersUsage {
+  if (!usage) {
+    return { tokens: ICE_SERVERS_BURST, refilledAt: current, lastAt: Number.NEGATIVE_INFINITY };
+  }
+  const refills = Math.floor((current - usage.refilledAt) / ICE_SERVERS_REFILL_MS);
+  if (refills <= 0) {
+    return usage;
+  }
+  const tokens = Math.min(ICE_SERVERS_BURST, usage.tokens + refills);
+  return { ...usage, tokens, refilledAt: tokens === ICE_SERVERS_BURST ? current : usage.refilledAt + refills * ICE_SERVERS_REFILL_MS };
 }
 
 function pairKey(a: string, b: string): string {

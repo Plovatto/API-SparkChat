@@ -227,7 +227,7 @@ describe('sfu leases', () => {
     const commit = vi.spyOn(quota, 'commit');
     const request = firstLease('open');
     expect(await leases.grant(request)).toBe(true);
-    expect(commit).toHaveBeenCalledExactlyOnceWith(USER, commitmentBytes(null, request.next, NOW), SFU_LEASE_MS + SFU_CLOSE_GRACE_MS + ANALYTICS_LAG_MS, 'sfu');
+    expect(commit).toHaveBeenCalledExactlyOnceWith(USER, commitmentBytes(null, request.next, NOW), SFU_LEASE_MS + SFU_CLOSE_GRACE_MS + ANALYTICS_LAG_MS, 'sfu', { renewal: false });
   });
 
   it('refuses a join on a stale meter or an overdue close, with open refused at 85%, but still renews', async () => {
@@ -261,6 +261,20 @@ describe('sfu leases', () => {
     staleMeter();
     expect(await leases.grant(renewal())).toBe(false);
     expect((await quota.snapshot()).committedBytes).toBe(0);
+  });
+
+  it('keeps renewing live sfu leases through thirty minutes of meter outage but admits nobody new', async () => {
+    const { leases, quota, clock, meter, meterAt, firstLease, renewal, topUp } = await harness();
+    meterAt(0);
+    await quota.snapshot();
+    const measuredAt = clock.now;
+    meter.down = true;
+    clock.now = measuredAt + 30 * MINUTE_MS;
+    expect(await leases.grant(firstLease('join'))).toBe(false);
+    expect(await leases.grant(topUp())).toBe(false);
+    expect(await leases.grant(renewal())).toBe(true);
+    clock.now += 1;
+    expect(await leases.grant(renewal())).toBe(false);
   });
 
   it('refuses a top-up of a window that already ended', async () => {

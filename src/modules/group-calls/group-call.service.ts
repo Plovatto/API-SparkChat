@@ -8,11 +8,13 @@ import {
   issueCommittedCredential,
   MAX_CALL_DURATION_MS,
   privateCallPeer,
+  revokeRetiredUsernames,
   revokeUsernames,
   RING_TIMEOUT_MS,
   SignalQueue,
   splitUsernames,
   STUN_ONLY_SERVERS,
+  TurnCredentialStore,
   TURN_TTL_SECONDS,
   type CallActor,
   type CallBudget,
@@ -87,6 +89,11 @@ interface InviteContext {
   target: GroupCallTarget;
 }
 
+interface CredentialOwner {
+  callId: string;
+  participantId: string;
+}
+
 interface UpgradeMember {
   participant: Omit<NewParticipant, 'joinedAt' | 'lease'>;
   socketId: string | null;
@@ -103,9 +110,11 @@ export class GroupCallService {
   private readonly topologies = new Map<string, TopologyState>();
   private readonly aloneSince = new Map<string, number>();
   private readonly bindings = new Map<string, string>();
+  private readonly superseded = new Map<string, Set<string>>();
   private readonly beats = new Map<string, number>();
   private readonly mediaStates = new Map<string, GroupCallMediaState>();
   private readonly signalQueue = new SignalQueue();
+  private readonly credentials = new TurnCredentialStore<CredentialOwner>(({ participantId }) => participantId);
   private readonly relayedKeys = new GroupKeyStore();
   private readonly sfuSince = new Map<string, number>();
   private readonly incoming = new Map<string, GroupCallIncomingPayload>();
@@ -328,15 +337,15 @@ export class GroupCallService {
     await this.queue.run(input.callId, async () => {
       const call = await this.requireActiveCall(input.callId);
       const participant = await this.participantOf(call.id, actor.userId);
-      if (!participant || (this.bindings.get(participant.id) !== actor.socketId && !(await this.resume(call, participant, actor, input.device)))) {
+      if (!participant || (this.bindings.get(participant.id) !== actor.socketId && !(await this.resume(call, participant, actor, input.device, { replaceLive: false })))) {
         throw AppError.of('groupCall.notParticipant');
       }
       const nowMs = this.now();
       this.beats.set(participant.id, nowMs);
       this.signalQueue.drop(call.id, participant.id);
       await this.repository.touchHeartbeat(participant.id, new Date(nowMs).toISOString());
-      if (input.relayed === false) {
-        await this.dropRelayCredentials([participant]);
+      if (input.relayed !== undefined) {
+        await this.followRelayRoute(participant, input.relayed, new Date(nowMs).toISOString());
       }
       if (input.media && this.rememberMedia(participant.id, input.media)) {
         await this.broadcastState(call.id);
@@ -356,7 +365,7 @@ export class GroupCallService {
       const nowMs = this.now();
       this.beats.set(sender.id, nowMs);
       const payload = { callId: call.id, from: actor.userId, envelope: input.envelope };
-      this.signalQueue.deliver(peer.id, payload, { socketId: this.reachableSocket(peer), lastBeatAt: this.lastBeatOf(peer), now: nowMs }, (socketId) => {
+      this.signalQueue.deliver(peer.id, payload, { socketId: this.reachableSocket(peer), now: nowMs }, (socketId) => {
         this.io.to(socketId).emit('group-call:signal', payload);
       });
     });
@@ -398,30 +407,47 @@ export class GroupCallService {
 
   async iceServers(actor: CallActor, callId: string): Promise<GroupCallIceServersPayload> {
     this.requireEnabled();
-    await this.queue.run(callId, async () => {
-      await this.requireDirectPair(actor, callId);
+    const sender = await this.queue.run(callId, async () => {
+      const context = await this.requireDirectPair(actor, callId);
       if (!this.limiter.tryIceServers(callId, actor.userId, actor.socketId)) {
         throw AppError.of('call.rateLimited');
       }
+      return context.sender;
     });
     const snapshot = await this.budget.snapshot();
-    const expiresAt = new Date(this.now() + TURN_TTL_SECONDS * 1000).toISOString();
-    const result = (iceServers: GroupCallIceServersPayload['iceServers']): GroupCallIceServersPayload => ({
+    const result = (iceServers: GroupCallIceServersPayload['iceServers'], expiresAtMs = this.now() + TURN_TTL_SECONDS * 1000): GroupCallIceServersPayload => ({
       callId,
       iceServers,
-      expiresAt,
+      expiresAt: new Date(expiresAtMs).toISOString(),
       degrade: degradeFor(snapshot.level),
     });
     const provider = this.turnProvider;
-    if (!provider || !snapshot.relayAvailable || (await this.callService.userRelayExhausted(actor.userId))) {
+    if (!provider || snapshot.exhausted) {
       return result(STUN_ONLY_SERVERS);
     }
-    const credential = await issueCommittedCredential(provider, this.budget, actor.userId, TURN_TTL_SECONDS);
+    if (await this.callService.userRelayExhausted(actor.userId)) {
+      await this.queue.run(callId, () => this.dropRelayCredentials([sender]));
+      return result(STUN_ONLY_SERVERS);
+    }
+    const held = this.credentials.reusable({ callId, participantId: sender.id }, this.now());
+    if (held) {
+      return result(held.credential.iceServers, held.expiresAtMs);
+    }
+    const renewal = splitUsernames(sender.turnUsername).length > 0;
+    if (!(renewal ? snapshot.renewalAvailable : snapshot.relayAvailable)) {
+      return result(STUN_ONLY_SERVERS);
+    }
+    const expiresAtMs = this.now() + TURN_TTL_SECONDS * 1000;
+    const credential = await issueCommittedCredential(provider, this.budget, actor.userId, TURN_TTL_SECONDS, { renewal });
     if (!credential) {
       return result(STUN_ONLY_SERVERS);
     }
-    await this.storeCredential(actor, callId, provider, credential);
-    return result(credential.iceServers);
+    await this.storeCredential(actor, callId, provider, credential, expiresAtMs);
+    return result(credential.iceServers, expiresAtMs);
+  }
+
+  holdsCall(socketId: string): boolean {
+    return [...this.bindings.values()].includes(socketId);
   }
 
   async sync(actor: CallActor, input: { device?: string } = {}): Promise<void> {
@@ -439,7 +465,7 @@ export class GroupCallService {
         return;
       }
       const bound = this.bindings.get(participant.id) === actor.socketId;
-      const resumed = !bound && input.device !== undefined && (await this.resume(call, participant, actor, input.device));
+      const resumed = !bound && input.device !== undefined && (await this.resume(call, participant, actor, input.device, { replaceLive: true }));
       if (bound) {
         await this.replayRelays(call, participant, actor.socketId);
       }
@@ -504,6 +530,7 @@ export class GroupCallService {
     await this.guardedMaintenance('media', () => this.maintainMedia());
     await this.guardedMaintenance('invites', () => this.expireRingingInvites());
     await this.guardedMaintenance('credentials', () => this.sweepCredentials());
+    await this.guardedMaintenance('retired credentials', () => this.revokeRetiredCredentials());
     await this.guardedMaintenance('availability', async () => {
       await this.availability();
     });
@@ -1012,6 +1039,7 @@ export class GroupCallService {
     }
     this.forgetRelays(call.id);
     this.bind(participant.id, actor.socketId, nowMs);
+    this.limiter.allowNextIceServers(call.id, participant.userId, actor.socketId);
     this.mediaStates.delete(participant.id);
     await this.repository.bumpEpoch(call.id);
     if (previous !== undefined && previous !== actor.socketId) {
@@ -1238,16 +1266,18 @@ export class GroupCallService {
     return context;
   }
 
-  private async storeCredential(actor: CallActor, callId: string, provider: TurnProvider, credential: TurnCredential): Promise<void> {
+  private async storeCredential(actor: CallActor, callId: string, provider: TurnProvider, credential: TurnCredential, expiresAtMs: number): Promise<void> {
     try {
       await this.queue.run(callId, async () => {
         const { sender } = await this.requireDirectPair(actor, callId);
         const previous = splitUsernames(sender.turnUsername);
-        const stillPending = previous.length > 0 ? await revokeUsernames(provider, previous) : [];
-        if (!(await this.repository.recordTurnIssued(sender.id, [credential.username, ...stillPending].join(','), this.nowIso()))) {
+        if (!(await this.repository.recordTurnIssued(sender.id, [credential.username, ...previous].join(','), this.nowIso()))) {
           throw AppError.of('groupCall.notParticipant');
         }
         this.budget.invalidate();
+        const owner = { callId, participantId: sender.id };
+        this.credentials.hold(owner, credential, expiresAtMs);
+        this.credentials.retire(owner, previous, this.now());
       });
     } catch (err) {
       if ((await revokeUsernames(provider, [credential.username])).length > 0) {
@@ -1258,11 +1288,26 @@ export class GroupCallService {
     }
   }
 
-  private async resume(call: GroupCallRecord, participant: GroupParticipantRecord, actor: CallActor, device: string): Promise<boolean> {
-    if (participant.deviceToken !== device || participant.authSessionId !== this.sessionIdOf(actor) || this.isConnected(this.bindings.get(participant.id))) {
+  private async resume(
+    call: GroupCallRecord,
+    participant: GroupParticipantRecord,
+    actor: CallActor,
+    device: string,
+    { replaceLive }: { replaceLive: boolean },
+  ): Promise<boolean> {
+    if (participant.deviceToken !== device || participant.authSessionId !== this.sessionIdOf(actor) || this.superseded.get(participant.id)?.has(actor.socketId)) {
+      return false;
+    }
+    const previous = this.bindings.get(participant.id);
+    if (!replaceLive && this.isConnected(previous)) {
       return false;
     }
     this.bind(participant.id, actor.socketId, this.now());
+    this.limiter.allowNextIceServers(call.id, participant.userId, actor.socketId);
+    if (previous !== undefined && previous !== actor.socketId) {
+      this.superseded.set(participant.id, (this.superseded.get(participant.id) ?? new Set<string>()).add(previous));
+      this.io.to(previous).emit('group-call:transferred', { callId: call.id });
+    }
     await this.replayRelays(call, participant, actor.socketId);
     return true;
   }
@@ -1316,6 +1361,7 @@ export class GroupCallService {
 
   private forgetParticipant(participantId: string): void {
     this.bindings.delete(participantId);
+    this.superseded.delete(participantId);
     this.beats.delete(participantId);
     this.mediaStates.delete(participantId);
   }
@@ -1357,7 +1403,39 @@ export class GroupCallService {
     }
   }
 
+  private async followRelayRoute(participant: GroupParticipantRecord, relayed: boolean, nowIso: string): Promise<void> {
+    const open = participant.relaySince !== null;
+    if (relayed ? open || splitUsernames(participant.turnUsername).length === 0 : !open) {
+      return;
+    }
+    await this.repository.setRelayWindow(participant.id, relayed, nowIso);
+  }
+
+  private async revokeRetiredCredentials(): Promise<void> {
+    const provider = this.turnProvider;
+    for (const { owner, usernames } of this.credentials.takeDue(this.now())) {
+      if (!provider) {
+        continue;
+      }
+      await this.guardedMaintenance(owner.callId, () =>
+        this.queue.run(owner.callId, async () => {
+          const participant = await this.repository.findParticipant(owner.participantId);
+          if (!participant || participant.leftAt !== null || participant.turnUsername === null) {
+            return;
+          }
+          const remaining = await revokeRetiredUsernames(provider, participant.turnUsername, usernames);
+          if (remaining !== null) {
+            await this.repository.closeRelayWindow(participant.id, this.nowIso(), participant.turnUsername, remaining.length > 0 ? remaining.join(',') : null);
+          }
+        }),
+      );
+    }
+  }
+
   private async dropRelayCredentials(participants: GroupParticipantRecord[]): Promise<boolean> {
+    for (const participant of participants) {
+      this.credentials.forget({ callId: participant.callId, participantId: participant.id });
+    }
     const provider = this.turnProvider;
     if (!provider) {
       return true;

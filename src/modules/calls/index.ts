@@ -19,5 +19,6 @@ export {
 } from './call.socket.js';
 export { CALL_ID_PATTERN, HEARTBEAT_TIMEOUT_MS, MAX_CALL_DURATION_MS, RING_TIMEOUT_MS, TURN_TTL_SECONDS } from './call.types.js';
 export type { CallKind, CallRecord, GroupCallBridge, IceServer } from './call.types.js';
-export { createCloudflareTurnProvider, issueCommittedCredential, revokeUsernames, splitUsernames, STUN_ONLY_SERVERS } from './turn-credentials.js';
+export { TurnCredentialStore } from './turn-credential-store.js';
+export { createCloudflareTurnProvider, issueCommittedCredential, revokeRetiredUsernames, revokeUsernames, splitUsernames, STUN_ONLY_SERVERS } from './turn-credentials.js';
 export type { TurnCredential, TurnProvider } from './turn-credentials.js';

@@ -271,8 +271,8 @@ const io = new Server<
   transports: ['websocket', 'polling'],
   maxHttpBufferSize: SOCKET_MAX_HTTP_BUFFER_SIZE,
   perMessageDeflate: SOCKET_PER_MESSAGE_DEFLATE,
-  pingInterval: 20000,
-  pingTimeout: 25000,
+  pingInterval: 10000,
+  pingTimeout: 15000,
   connectionStateRecovery: {
     maxDisconnectionDuration: 5 * 60 * 1000,
     skipMiddlewares: true,

@@ -12,7 +12,7 @@ import {
   SFU_LEASE_MS,
   type LeaseRequest,
 } from '@/modules/group-calls/sfu-lease.js';
-import type { RealtimeQuota } from '@/modules/realtime-quota/index.js';
+import { RENEWAL_METER_MAX_AGE_MS, type RealtimeQuota } from '@/modules/realtime-quota/index.js';
 import { SFU_RETRY_BACKOFF_MAX_MS } from '@/modules/group-calls/group-call.media.js';
 import { ANSWER, CALL, GB, OTHER_CALL, setup, START, withPublishers, type Setup } from './support/group-call-media-fixture.js';
 import {
@@ -61,9 +61,9 @@ async function commitmentsOf(s: Setup, userId?: string) {
   return rows.filter((row) => row.kind === 'sfu' && (userId === undefined || row.userId === userId)).map(({ bytes, expiresAt }) => ({ bytes, expiresAt }));
 }
 
-function staleMeter(quota: RealtimeQuota): void {
+function staleMeter(quota: RealtimeQuota, ageMs = RENEWAL_METER_MAX_AGE_MS + 1): void {
   const measured = quota.snapshot.bind(quota);
-  vi.spyOn(quota, 'snapshot').mockImplementation(async () => ({ ...(await measured()), healthy: false }));
+  vi.spyOn(quota, 'snapshot').mockImplementation(async () => ({ ...(await measured()), healthy: false, renewable: ageMs <= RENEWAL_METER_MAX_AGE_MS }));
 }
 
 function joinFor(s: Setup, userId: string): LeaseRequest {
@@ -99,7 +99,20 @@ describe('group call lease renewal', () => {
     expect(leaseOf(await s.participantOf('bob'))?.expiresAtMs).toBe(START + SFU_LEASE_MS);
   });
 
-  it('stops renewing when the meter is older than 10 min and expires the participants when their leases end', async () => {
+  it('keeps renewing live leases while the meter is between 10 and 30 min old', async () => {
+    const s = await setup();
+    await s.publish('alice', ['audio']);
+    staleMeter(s.quota, 20 * 60_000);
+    s.budget.invalidate();
+    s.clock.now += 240_000;
+    expect(await sweep(s)).toEqual({ expired: [], endCalls: [] });
+    expect(await commitmentsOf(s)).not.toEqual([]);
+
+    s.clock.now += 60_000;
+    expect(await sweep(s)).toEqual({ expired: [], endCalls: [] });
+  });
+
+  it('stops renewing when the meter is older than 30 min and expires the participants when their leases end', async () => {
     const s = await setup();
     const alice = await s.publish('alice', ['audio']);
     staleMeter(s.quota);
@@ -781,7 +794,7 @@ describe('group call maintenance in the service', () => {
     await first;
   });
 
-  it('stops renewing on a stale meter and removes participants until the call ends because one is left', async () => {
+  it('stops renewing on a meter older than 30 min and removes participants until the call ends because one is left', async () => {
     const { h, alice, bob, carol, callId } = await sfuCall();
     const session = await sessionFor(h, callId, alice.id);
     staleMeter(h.realtimeQuota);

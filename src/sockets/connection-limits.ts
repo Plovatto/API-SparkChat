@@ -75,7 +75,7 @@ export function admitSocketConnection(socket: AppSocket, tracker: SocketConnecti
   return true;
 }
 
-export function enforceUserSocketCap(io: AppServer, userId: string, maxPerUser: number): void {
+export function enforceUserSocketCap(io: AppServer, userId: string, maxPerUser: number, isProtected: (socketId: string) => boolean = () => false): void {
   const sockets = listUserSockets(io, userId);
   const excess = sockets.length - maxPerUser;
   if (excess <= 0) {
@@ -83,7 +83,7 @@ export function enforceUserSocketCap(io: AppServer, userId: string, maxPerUser: 
   }
 
   logger.warn({ userId, sockets: sockets.length }, 'Too many sockets for user; closing the oldest');
-  for (const socket of sockets.slice(0, excess)) {
+  for (const socket of sockets.filter((candidate) => !isProtected(candidate.id)).slice(0, excess)) {
     socket.emit('error', errorPayload('rateLimit.socket'));
     socket.disconnect(true);
   }

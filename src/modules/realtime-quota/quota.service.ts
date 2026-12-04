@@ -4,6 +4,7 @@ import type { RealtimeCommitmentRepository } from './quota.repository.js';
 
 const METER_INTERVAL_MS = 60_000;
 const METER_MAX_AGE_MS = 10 * 60_000;
+export const RENEWAL_METER_MAX_AGE_MS = 30 * 60_000;
 export const MAX_LIVE_COMMITMENTS: Record<CommitmentKind, number> = { turn: 6, sfu: 16 };
 export const MAX_LIVE_COMMITMENTS_PER_USER = MAX_LIVE_COMMITMENTS.turn;
 
@@ -16,6 +17,11 @@ export interface QuotaSnapshot {
   committedBytes: number;
   level: QuotaLevel;
   healthy: boolean;
+  renewable: boolean;
+}
+
+export interface CommitOptions {
+  renewal?: boolean;
 }
 
 export interface RealtimeQuotaOptions {
@@ -47,17 +53,19 @@ export class RealtimeQuota {
     await this.refreshMeasurement(current);
     const committedBytes = await this.repository.pendingBytes(this.settledBefore(current));
     const usedBytes = this.measurement?.bytes ?? 0;
-    const healthy = this.measurement !== null && current - this.measurement.at <= METER_MAX_AGE_MS;
-    return { usedBytes, committedBytes, level: quotaLevel(usedBytes), healthy };
+    const meterAgeMs = this.measurement === null ? null : current - this.measurement.at;
+    const healthy = meterAgeMs !== null && meterAgeMs <= METER_MAX_AGE_MS;
+    const renewable = meterAgeMs !== null && meterAgeMs <= RENEWAL_METER_MAX_AGE_MS;
+    return { usedBytes, committedBytes, level: quotaLevel(usedBytes), healthy, renewable };
   }
 
-  commit(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind = 'turn'): Promise<string | null> {
+  commit(userId: string, bytes: number, ttlMs: number, kind: CommitmentKind = 'turn', options: CommitOptions = {}): Promise<string | null> {
     return this.exclusive(async () => {
       if (!isPositiveSafeInteger(bytes)) {
         return null;
       }
-      const { usedBytes, committedBytes, healthy } = await this.snapshot();
-      if (!healthy || usedBytes + committedBytes + bytes > HARD_STOP_BYTES) {
+      const { usedBytes, committedBytes, healthy, renewable } = await this.snapshot();
+      if (!(options.renewal ? renewable : healthy) || usedBytes + committedBytes + bytes > HARD_STOP_BYTES) {
         return null;
       }
       const current = this.now();

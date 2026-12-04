@@ -4,9 +4,11 @@ import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
 import { CallBudget, CallRateLimiter, CallService, type GroupCallBridge } from '@/modules/calls/index.js';
+import { RETIRED_CREDENTIAL_GRACE_MS } from '@/modules/calls/turn-credential-store.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
+import type { SocketConnectionLimits } from '@/sockets/connection-limits.js';
 import { fakeTurn, type FakeTurn } from './support/fake-turn.js';
-import { collectEvents, settle, startSocketHarness, waitForEvent, type TestClient } from './support/socket-harness.js';
+import { collectEvents, settle, startSocketHarness, waitForDisconnect, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
 
@@ -35,11 +37,14 @@ function newCallId(): string {
   return randomBytes(16).toString('base64url');
 }
 
-async function setup(options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge } = {}) {
+async function setup(
+  options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge; connectionLimits?: SocketConnectionLimits } = {},
+) {
   clock.now = Date.UTC(2026, 5, 15, 12, 0, 0);
   const { groups } = options;
   const h = await startSocketHarness({
     calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}), ...(groups ? { groups: () => groups } : {}) },
+    ...(options.connectionLimits ? { socketConnectionLimits: options.connectionLimits } : {}),
   });
   harness = h;
   const alice = await h.createAccount('Alice');
@@ -834,42 +839,37 @@ describe('TURN credentials', () => {
     expect(await h.callRepository.getUsage(monthKey(clock.now))).toBe(675_000_000);
   });
 
-  it('drops relay credentials as soon as a device reports a direct route, so a long direct call costs nothing', async () => {
+  it('keeps relay credentials on a direct route report so the device can fall back, and only counts relayed time', async () => {
     const turn = fakeTurn();
     const { h, alice, room, aliceClient, bobClient } = await setup({ turn });
-    const first = await ring(h, aliceClient, [bobClient], room.id);
-    await answer(aliceClient, bobClient, first);
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
     for (const client of [aliceClient, bobClient]) {
       const issued = waitForEvent(client, 'call:ice-servers-result');
-      client.emit('call:ice-servers', { callId: first, protectIp: false });
+      client.emit('call:ice-servers', { callId, protectIp: false });
       await issued;
     }
     clock.now += 3_000;
     for (const client of [aliceClient, bobClient]) {
-      await beat(client, first, false);
+      await beat(client, callId, false);
     }
-    expect(turn.revoked.sort()).toEqual(['turn-user-1', 'turn-user-2']);
-    const row = await callRow(h, first);
-    expect([row.turnUsername, row.calleeTurnUsername, row.callerRelaySince, row.calleeRelaySince]).toEqual([null, null, null, null]);
+    expect(turn.revoked).toEqual([]);
+    const row = await callRow(h, callId);
+    expect([row.turnUsername, row.calleeTurnUsername, row.callerRelaySince, row.calleeRelaySince]).toEqual(['turn-user-1', 'turn-user-2', null, null]);
     expect([row.callerRelayMs, row.calleeRelayMs]).toEqual([3_000, 3_000]);
 
     clock.now += 7 * 60 * 60 * 1000;
     for (const client of [aliceClient, bobClient]) {
-      await beat(client, first, false);
+      await beat(client, callId, false);
     }
-    expect(turn.revoked).toHaveLength(2);
-    expect(await relaySeconds(h, first)).toBe(6);
+    expect(await relaySeconds(h, callId)).toBe(6);
     const ended = waitForEvent(bobClient, 'call:ended');
-    aliceClient.emit('call:hangup', { callId: first });
+    aliceClient.emit('call:hangup', { callId });
     await ended;
+    await settle(100);
+    expect([...turn.revoked].sort()).toEqual(['turn-user-1', 'turn-user-2']);
     expect(await h.callRepository.getUsage(monthKey(clock.now))).toBe(6 * 187_500);
     expect(await h.callRepository.relaySecondsForUser(alice.user.id, '2000-01-01T00:00:00.000Z', new Date(clock.now).toISOString())).toBe(3);
-
-    const second = await ring(h, aliceClient, [bobClient], room.id);
-    await answer(aliceClient, bobClient, second);
-    const again = waitForEvent<Record<string, unknown>>(aliceClient, 'call:ice-servers-result');
-    aliceClient.emit('call:ice-servers', { callId: second, protectIp: false });
-    expect(await again).toMatchObject({ iceServers: [{ urls: ['stun:stun.cloudflare.com:3478'] }, { urls: ['turn:turn.cloudflare.com:3478'] }] });
   });
 
   it('counts every minute relay credentials are live, whatever the device claims, and reopens the window on a new request', async () => {
@@ -902,7 +902,7 @@ describe('TURN credentials', () => {
     expect(await h.callRepository.relaySecondsForUser(bob.user.id, '2000-01-01T00:00:00.000Z', new Date(clock.now).toISOString())).toBe(0);
   });
 
-  it('keeps counting while a revocation fails and keeps the username for the sweeper', async () => {
+  it('pauses the relay window on a direct route report and reopens it when the device relays again', async () => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
@@ -910,49 +910,118 @@ describe('TURN credentials', () => {
     const issued = waitForEvent(aliceClient, 'call:ice-servers-result');
     aliceClient.emit('call:ice-servers', { callId, protectIp: false });
     await issued;
-    turn.failRevoke = true;
     clock.now += 60_000;
     await beat(aliceClient, callId, false);
-    const row = await callRow(h, callId);
-    expect(row.turnUsername).toBe('turn-user-1');
-    expect(row.callerRelaySince).not.toBeNull();
+    clock.now += 10 * 60_000;
+    await beat(aliceClient, callId, false);
     expect(await relaySeconds(h, callId)).toBe(60);
+
+    await beat(aliceClient, callId, true);
+    expect((await callRow(h, callId)).callerRelaySince).toBe(new Date(clock.now).toISOString());
+    clock.now += 30_000;
+    await beat(aliceClient, callId, true);
+    expect(await relaySeconds(h, callId)).toBe(90);
+    expect(turn.revoked).toEqual([]);
+    expect((await callRow(h, callId)).turnUsername).toBe('turn-user-1');
   });
 
-  it('keeps the window open and the new username when credentials are reissued while a direct route report is revoking the old ones', async () => {
+  it('hands the same credential back while it still outlives the next client refresh, without a new commitment', async () => {
     const turn = fakeTurn();
     const { h, alice, room, aliceClient, bobClient } = await setup({ turn });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
     await answer(aliceClient, bobClient, callId);
-    const issued = waitForEvent(aliceClient, 'call:ice-servers-result');
+    const first = waitForEvent<Record<string, unknown>>(aliceClient, 'call:ice-servers-result');
     aliceClient.emit('call:ice-servers', { callId, protectIp: false });
-    await issued;
+    const issued = await first;
+
+    clock.now += 15 * 60_000;
     const other = await h.connectAs(alice);
-    const closing = vi.spyOn(h.callRepository, 'closeRelayWindow');
+    const again = waitForEvent(other, 'call:ice-servers-result');
+    other.emit('call:ice-servers', { callId, protectIp: true });
+    expect(await again).toEqual({ ...issued, relayOnly: true });
+    expect(turn.generated).toBe(1);
+    expect(turn.revoked).toEqual([]);
+    expect((await h.realtimeQuota.snapshot()).committedBytes).toBe(RELAY_CREDENTIAL_BYTES);
+  });
+
+  it('serializes concurrent credential requests of one participant so no issued username is lost', async () => {
+    const turn = fakeTurn();
+    const { h, alice, room, aliceClient, bobClient } = await setup({ turn });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const other = await h.connectAs(alice);
     let release = (): void => undefined;
-    turn.holdNextRevoke = new Promise<void>((resolve) => {
+    turn.holdNextGenerate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    clock.now += 20 * 60 * 1000;
-    aliceClient.emit('call:heartbeat', { callId, relayed: false });
-    await vi.waitFor(() => expect(turn.holdNextRevoke).toBeNull());
-    const reissued = waitForEvent(other, 'call:ice-servers-result');
+    const first = waitForEvent<{ iceServers: { username?: string }[] }>(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await vi.waitFor(() => expect(turn.generateSpy).toHaveBeenCalledTimes(1));
+    clock.now += 3_000;
+    const second = waitForEvent<{ iceServers: { username?: string }[] }>(other, 'call:ice-servers-result');
     other.emit('call:ice-servers', { callId, protectIp: false });
-    await reissued;
+    await settle(100);
     release();
-    await vi.waitFor(() => expect(closing).toHaveBeenCalledTimes(1));
-    expect(await closing.mock.results[0]?.value).toBe(false);
+
+    expect((await first).iceServers.at(-1)?.username).toBe('turn-user-1');
+    expect((await second).iceServers.at(-1)?.username).toBe('turn-user-1');
+    expect(turn.generateSpy).toHaveBeenCalledTimes(1);
+    expect((await callRow(h, callId)).turnUsername).toBe('turn-user-1');
+  });
+
+  it('keeps the previous credential alive until the new one had time to take over, covered by its own commitment', async () => {
+    const turn = fakeTurn();
+    const { h, room, aliceClient, bobClient } = await setup({ turn });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const first = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await first;
+
+    clock.now += 16 * 60_000;
+    const reissued = waitForEvent<{ iceServers: { username?: string }[] }>(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    expect((await reissued).iceServers.at(-1)?.username).toBe('turn-user-2');
+    expect(turn.revoked).toEqual([]);
+    expect((await callRow(h, callId)).turnUsername).toBe('turn-user-2,turn-user-1');
+    expect((await h.realtimeQuota.snapshot()).committedBytes).toBe(2 * RELAY_CREDENTIAL_BYTES);
+
+    clock.now += RETIRED_CREDENTIAL_GRACE_MS - 1;
+    await h.callService.runMaintenance();
+    expect(turn.revoked).toEqual([]);
+    clock.now += 1;
+    await h.callService.runMaintenance();
+    expect(turn.revoked).toEqual(['turn-user-1']);
     const row = await callRow(h, callId);
     expect(row.turnUsername).toBe('turn-user-2');
     expect(row.callerRelaySince).not.toBeNull();
-    expect(row.callerRelayMs).toBe(0);
+  });
 
-    clock.now += 10 * 60 * 1000;
-    const ended = waitForEvent(bobClient, 'call:ended');
-    aliceClient.emit('call:hangup', { callId });
-    await ended;
-    expect(turn.revoked).toContain('turn-user-2');
-    expect(await h.callRepository.getUsage(monthKey(clock.now))).toBe(30 * 60 * 187_500);
+  it('renews the credential of an admitted call through a meter outage of up to thirty minutes but issues no first one', async () => {
+    const turn = fakeTurn();
+    let meterDown = false;
+    const measuredBytes = (): number => {
+      if (meterDown) {
+        throw new Error('meter down');
+      }
+      return 0;
+    };
+    const { h, room, aliceClient, bobClient } = await setup({ turn, measuredBytes });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const first = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await first;
+
+    meterDown = true;
+    clock.now += 20 * 60_000;
+    const refused = expectError(bobClient, 'call:ice-servers');
+    bobClient.emit('call:ice-servers', { callId, protectIp: true });
+    expect((await refused).code).toBe('call.relayUnavailable');
+    const renewed = waitForEvent<{ iceServers: { username?: string }[] }>(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: true });
+    expect((await renewed).iceServers.at(-1)?.username).toBe('turn-user-2');
+    expect(turn.generated).toBe(2);
   });
 
   it('only closes a relay window when the stored usernames still match the ones that were revoked', async () => {
@@ -1387,6 +1456,35 @@ describe('same tab on a new socket', () => {
     expect(late).toHaveLength(0);
   });
 
+  it('replays signals sent to a socket that still looked alive once the same tab comes back on a new socket', async () => {
+    const { h, bob, callId, aliceClient, bobClient } = await liveCall();
+    const delivered = waitForEvent(bobClient, 'call:signal');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'into-a-half-open-socket' });
+    await delivered;
+    const switched = await h.connectAs(bob);
+    const flushed = waitForEvent<{ envelope: string }>(switched, 'call:signal');
+    switched.emit('call:sync', { callId, device: TAB_B });
+    expect((await flushed).envelope).toBe('into-a-half-open-socket');
+  });
+
+  it('lets the same tab fetch ice servers right after rebinding on a new socket, inside the cooldown', async () => {
+    const { h, alice, callId, aliceClient } = await liveCall();
+    const first = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await first;
+    const switched = await h.connectAs(alice);
+    const state = waitForEvent(switched, 'call:state');
+    switched.emit('call:sync', { callId, device: TAB_A });
+    await state;
+
+    const again = waitForEvent(switched, 'call:ice-servers-result');
+    switched.emit('call:ice-servers', { callId, protectIp: false });
+    expect(await again).toMatchObject({ callId });
+    const limited = expectError(switched, 'call:ice-servers');
+    switched.emit('call:ice-servers', { callId, protectIp: false });
+    expect((await limited).code).toBe('call.rateLimited');
+  });
+
   it('keeps signals for a bound socket that went silent and delivers them when the tab comes back', async () => {
     const { h, bob, callId, aliceClient } = await liveCall();
     clock.now += 16_000;
@@ -1538,6 +1636,51 @@ describe('event ordering', () => {
     expect((await callRow(h, callId)).state).toBe('accepted');
   });
 
+  it('relays signals while an ice-servers request of the same socket waits for the TURN provider', async () => {
+    const turn = fakeTurn();
+    const { h, bob, room, aliceClient, bobClient } = await setup({ turn });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    let release = (): void => undefined;
+    turn.holdNextGenerate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ice = waitForEvent(aliceClient, 'call:ice-servers-result');
+    aliceClient.emit('call:ice-servers', { callId, protectIp: false });
+    await vi.waitFor(() => expect(turn.generateSpy).toHaveBeenCalled());
+
+    const relayed = waitForEvent<{ envelope: string }>(bobClient, 'call:signal', (payload: { envelope: string }) => payload.envelope === 'second');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'first' });
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'second' });
+    const order = collectEvents<{ envelope: string }>(bobClient, 'call:signal');
+    await relayed;
+    expect(order.map((payload) => payload.envelope)).toEqual(['first', 'second']);
+    release();
+    await ice;
+  });
+
+  it('checks signals of the bound socket against the live call in memory instead of reading the call each time', async () => {
+    const { h, bob, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const first = waitForEvent(bobClient, 'call:signal');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'one' });
+    await first;
+
+    const reads = vi.spyOn(h.callRepository, 'findById');
+    const second = waitForEvent(bobClient, 'call:signal', (payload: { envelope: string }) => payload.envelope === 'two');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'two' });
+    await second;
+    expect(reads).not.toHaveBeenCalled();
+
+    const ended = waitForEvent(bobClient, 'call:ended');
+    aliceClient.emit('call:hangup', { callId });
+    await ended;
+    const refused = expectError(aliceClient, 'call:signal');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'late' });
+    expect((await refused).code).toBe('call.invalidState');
+  });
+
   it('keeps processing after a failing event and bounds the queue', async () => {
     const { h, room, aliceClient, bobClient } = await setup();
     const callId = await ring(h, aliceClient, [bobClient], room.id);
@@ -1561,6 +1704,23 @@ describe('event ordering', () => {
     const state = waitForEvent(bobClient, 'call:state');
     bobClient.emit('call:sync', {});
     expect(await state).toMatchObject({ callId });
+  });
+});
+
+describe('per user socket cap', () => {
+  it('never closes the socket bound to a live call when the user opens too many sockets', async () => {
+    const { h, alice, room, aliceClient, bobClient } = await setup({ connectionLimits: { maxPerIp: 100, maxPerUser: 3, unauthenticatedTimeoutMs: 0 } });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    const second = await h.connectAs(alice);
+    const third = await h.connectAs(alice);
+    const dropped = waitForDisconnect(second);
+
+    const fourth = await h.connectAs(alice);
+    await dropped;
+
+    expect([aliceClient.connected, second.connected, third.connected, fourth.connected]).toEqual([true, false, true, true]);
+    expect((await callRow(h, callId)).state).not.toBe('ended');
   });
 });
 
@@ -1636,7 +1796,7 @@ describe('hardening', () => {
     expect((await callRow(h, callId)).turnRevokedAt).toBe(endedAt);
   });
 
-  it('keeps the previous username for the sweeper when its revocation fails on reissue', async () => {
+  it('keeps the previous username for the end of the call when its deferred revocation fails', async () => {
     const turn = fakeTurn();
     const { h, room, aliceClient, bobClient } = await setup({ turn });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
@@ -1646,10 +1806,12 @@ describe('hardening', () => {
     await first;
 
     turn.failRevoke = true;
-    clock.now += 11_000;
+    clock.now += 16 * 60_000;
     const second = waitForEvent(aliceClient, 'call:ice-servers-result');
     aliceClient.emit('call:ice-servers', { callId, protectIp: false });
     await second;
+    clock.now += RETIRED_CREDENTIAL_GRACE_MS;
+    await h.callService.runMaintenance();
     expect((await callRow(h, callId)).turnUsername).toBe('turn-user-2,turn-user-1');
 
     turn.failRevoke = false;
@@ -1686,9 +1848,8 @@ describe('hardening', () => {
     expect((await early).code).toBe('call.notAllowed');
 
     clock.now += 76_000;
-    reconnected.emit('call:heartbeat', { callId });
-    await settle(100);
     const signal = waitForEvent<{ envelope: string }>(bobClient, 'call:signal');
+    reconnected.emit('call:heartbeat', { callId });
     reconnected.emit('call:signal', { callId, to: bob.user.id, envelope: 'after-takeover' });
     expect((await signal).envelope).toBe('after-takeover');
 
@@ -1954,8 +2115,8 @@ describe('hardening', () => {
     expect(tabletSignals).toHaveLength(0);
   });
 
-  it('queues signals briefly for an unbound peer instead of broadcasting them, then flushes on sync', async () => {
-    const { h, alice, bob, room, aliceClient, bobClient } = await setup();
+  it('queues signals briefly for an unbound peer instead of broadcasting them, and never replays them to another device that takes the call over', async () => {
+    const { h, bob, room, aliceClient, bobClient } = await setup();
     const bobTablet = await h.connectAs(bob);
     const callId = await ring(h, aliceClient, [bobClient], room.id);
     await answer(aliceClient, bobClient, callId);
@@ -1967,10 +2128,15 @@ describe('hardening', () => {
     await settle(200);
     expect(tabletSignals).toHaveLength(0);
 
-    const flushed = waitForEvent<{ envelope: string }>(bobTablet, 'call:signal');
-    bobTablet.emit('call:sync', {});
-    expect((await flushed).envelope).toBe('queued');
-    void alice;
+    const state = waitForEvent(bobTablet, 'call:state');
+    bobTablet.emit('call:sync', { device: 'tab-tablet-0123456789abcdef' });
+    await state;
+    await settle(100);
+    expect(tabletSignals).toHaveLength(0);
+
+    const live = waitForEvent<{ envelope: string }>(bobTablet, 'call:signal');
+    aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'after-takeover' });
+    expect((await live).envelope).toBe('after-takeover');
   });
 
   it('does not announce declined-elsewhere when the decline did not end the call', async () => {
@@ -2011,12 +2177,17 @@ describe('call transfer between devices', () => {
     const stillOld = waitForEvent<{ envelope: string }>(bobClient, 'call:signal');
     aliceClient.emit('call:signal', { callId, to: bob.user.id, envelope: 'old-still-bound' });
     expect((await stillOld).envelope).toBe('old-still-bound');
+    const toOld = waitForEvent<{ envelope: string }>(aliceClient, 'call:signal');
+    bobClient.emit('call:signal', { callId, to: alice.user.id, envelope: 'for-the-old-device' });
+    expect((await toOld).envelope).toBe('for-the-old-device');
+    const phoneSignals = collectEvents<{ envelope: string }>(alicePhone, 'call:signal');
 
     const transferred = waitForEvent<{ callId: string }>(aliceClient, 'call:transferred');
     const accepted = waitForEvent<{ callId: string; envelope: string }>(alicePhone, 'call:transfer-accepted');
     bobClient.emit('call:transfer-accept', { callId, envelope: 'transfer-accept-envelope' });
     expect(await accepted).toEqual({ callId, envelope: 'transfer-accept-envelope' });
     expect(await transferred).toEqual({ callId });
+    expect(phoneSignals).toEqual([]);
 
     const signal = waitForEvent<{ envelope: string }>(bobClient, 'call:signal');
     alicePhone.emit('call:signal', { callId, to: bob.user.id, envelope: 'from-phone' });

@@ -332,6 +332,21 @@ export class GroupCallRepository implements SfuUsageSource {
       .where(and(eq(groupCallParticipants.id, participantId), eq(groupCallParticipants.turnUsername, expected)));
   }
 
+  async setRelayWindow(participantId: string, relayed: boolean, nowIso: string): Promise<void> {
+    const { relayMs, relaySince, turnUsername } = groupCallParticipants;
+    if (relayed) {
+      await this.db
+        .update(groupCallParticipants)
+        .set({ relaySince: nowIso })
+        .where(and(liveParticipant(participantId), isNull(relaySince), isNotNull(turnUsername)));
+      return;
+    }
+    await this.db
+      .update(groupCallParticipants)
+      .set({ relayMs: sql`${relayMs} + ${elapsedMsSql(relaySince, nowIso)}`, relaySince: null })
+      .where(and(liveParticipant(participantId), isNotNull(relaySince)));
+  }
+
   async findDepartedWithCredentials(limit: number): Promise<GroupParticipantRecord[]> {
     const rows = await this.db
       .select()

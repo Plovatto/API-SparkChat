@@ -122,7 +122,7 @@ export function registerSocketHandlers(io: AppServer, deps: SocketDeps): void {
         deps.groupCallService.releaseSocket(released.id, userId).catch(logHookFailure('onSessionReleased'));
       },
       onAuthenticated: ({ socket: authenticated, userId }) => {
-        enforceUserSocketCap(io, userId, connectionLimits.maxPerUser);
+        enforceUserSocketCap(io, userId, connectionLimits.maxPerUser, (socketId) => deps.callService.holdsCall(socketId) || deps.groupCallService.holdsCall(socketId));
         deps.callService
           .getConfig()
           .then((config) => authenticated.emit('call:config', config))
