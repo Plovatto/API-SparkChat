@@ -38,6 +38,7 @@ import type {
   GroupCallLeftReason,
   GroupCallMediaState,
   GroupCallReadyTopology,
+  GroupCallSources,
   GroupCallStatePayload,
 } from './group-call.events.js';
 import { GroupKeyStore } from './group-call.key-store.js';
@@ -59,6 +60,7 @@ import {
   type MaintainedCall,
   type NewParticipant,
   type ParticipantLease,
+  type PublishedSource,
 } from './group-call.types.js';
 import { degradeFor, SFU_CLOSE_BLOCK_MS, SFU_CLOSE_GRACE_MS } from './sfu-lease.js';
 
@@ -139,6 +141,7 @@ export class GroupCallService {
     this.now = options.now ?? Date.now;
     this.enabled = options.enabled;
     this.push = options.push ?? null;
+    media?.onSourcesChanged((callId) => this.announceSources(callId));
   }
 
   async available(target: GroupCallTarget = 'direct'): Promise<boolean> {
@@ -1173,8 +1176,17 @@ export class GroupCallService {
     }
   }
 
+  private announceSources(callId: string): void {
+    this.queue
+      .run(callId, () => this.broadcastState(callId))
+      .catch((err: unknown) => {
+        logger.error({ err, callId }, 'Failed to broadcast group call sources');
+      });
+  }
+
   private async statePayload(call: GroupCallRecord, participants: GroupParticipantRecord[]): Promise<GroupCallStatePayload> {
     const { level } = await this.budget.snapshot();
+    const sources = sourcesByUser(await this.repository.openSources(call.id));
     return {
       callId: call.id,
       origin: call.origin,
@@ -1186,11 +1198,13 @@ export class GroupCallService {
       degrade: degradeFor(level),
       participants: participants.map((participant) => {
         const media = this.mediaStates.get(participant.id);
+        const published = sources.get(participant.userId);
         return {
           userId: participant.userId,
           joinedAt: participant.joinedAt,
           live: this.isConnected(this.bindings.get(participant.id)),
           ...(media ? { media: { ...media } } : {}),
+          ...(published ? { sources: published } : {}),
         };
       }),
     };
@@ -1531,6 +1545,16 @@ function upgradeMembers(participants: HandOverParticipant[]): UpgradeMember[] {
 
 function ringKey(callId: string, userId: string): string {
   return `${callId}:${userId}`;
+}
+
+function sourcesByUser(published: PublishedSource[]): Map<string, GroupCallSources> {
+  const sources = new Map<string, GroupCallSources>();
+  for (const { userId, kind, trackName } of published) {
+    const current = sources.get(userId) ?? {};
+    current[kind] = trackName;
+    sources.set(userId, current);
+  }
+  return sources;
 }
 
 function userIdsOf(participants: GroupParticipantRecord[]): string[] {

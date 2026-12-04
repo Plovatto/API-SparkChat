@@ -1,15 +1,18 @@
 import type { CallKind, CallMediaState, IceServer } from '../calls/index.js';
-import type { GroupCallEndReason, GroupCallOrigin, GroupDegrade, GroupTopology, ParticipantLeaveReason } from './group-call.types.js';
+import type { GroupCallEndReason, GroupCallOrigin, GroupDegrade, GroupTopology, ParticipantLeaveReason, SfuTrackKind } from './group-call.types.js';
 
 export interface GroupCallMediaState extends CallMediaState {
   screen?: boolean;
 }
+
+export type GroupCallSources = Partial<Record<SfuTrackKind, string>>;
 
 export interface GroupCallParticipantView {
   userId: string;
   joinedAt: string;
   live: boolean;
   media?: GroupCallMediaState;
+  sources?: GroupCallSources;
 }
 
 export interface GroupCallStatePayload {
@@ -72,7 +75,7 @@ export interface GroupCallClientToServerEvents {
   'group-call:keys': (payload: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }) => void;
   'group-call:topology-ready': (payload: { callId: string; topology: GroupCallReadyTopology }) => void;
   'group-call:ice-servers': (payload: { callId: string }) => void;
-  'group-call:invite': (payload: { callId: string; inviteeId: string; envelope: string; device: string }) => void;
+  'group-call:invite': (payload: { callId: string; inviteeId: string; envelope: string; device: string; clientTempId?: string }) => void;
   'group-call:candidates': (payload: { callId: string }) => void;
 }
 

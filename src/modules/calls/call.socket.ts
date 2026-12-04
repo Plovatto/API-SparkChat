@@ -136,6 +136,7 @@ const MAX_QUEUED_EVENTS = 64;
 export interface SequentialLane {
   lane?: 'control' | 'signal';
   barrier?: boolean;
+  clientTempId?: string | undefined;
 }
 
 export function createSequentialHandler(socket: AppSocket) {
@@ -144,9 +145,10 @@ export function createSequentialHandler(socket: AppSocket) {
   let barrier: Promise<void> = Promise.resolve();
   let queued = 0;
 
-  return (event: string, work: (actor: CallActor) => Promise<void>, { lane = 'control', barrier: blocksSignals = true }: SequentialLane = {}): void => {
+  return (event: string, work: (actor: CallActor) => Promise<void>, { lane = 'control', barrier: blocksSignals = true, clientTempId }: SequentialLane = {}): void => {
+    const echo = clientTempId ? { event, clientTempId } : { event };
     if (queued >= MAX_QUEUED_EVENTS) {
-      socket.emit('error', { ...errorPayload('call.rateLimited'), event });
+      socket.emit('error', { ...errorPayload('call.rateLimited'), ...echo });
       return;
     }
     queued += 1;
@@ -159,7 +161,7 @@ export function createSequentialHandler(socket: AppSocket) {
         try {
           await work(actor);
         } catch (error) {
-          socket.emit('error', { ...extractErrorPayload(isOversizedEnvelope(error) ? AppError.of('call.signalTooLarge') : error), event });
+          socket.emit('error', { ...extractErrorPayload(isOversizedEnvelope(error) ? AppError.of('call.signalTooLarge') : error), ...echo });
         }
       } finally {
         queued -= 1;

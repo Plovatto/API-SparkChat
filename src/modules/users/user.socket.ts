@@ -116,7 +116,7 @@ const authFailedPayloadSchema = errorPayloadSchema.extend({
 });
 
 const errorEventPayloadSchema = errorPayloadSchema.extend({
-  clientTempId: z.string().optional().openapi({ description: 'Presente quando o erro se refere a um message:send que trouxe clientTempId' }),
+  clientTempId: z.string().optional().openapi({ description: 'Present when the error refers to a message:send, message:schedule, message:unschedule or group-call:invite that carried clientTempId' }),
   event: z.string().optional().openapi({ description: 'Evento de origem, presente nos erros das consultas de chaves E2EE, de e2e:publish-keys, de e2e:publish-signing-key e de message:react' }),
   messageId: z.string().optional().openapi({ description: 'Presente quando o erro se refere a um message:react; identifica a mensagem cuja reação falhou' }),
 });

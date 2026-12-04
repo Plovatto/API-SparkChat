@@ -4,7 +4,7 @@ import { registerClientEvents, registerServerEvents } from '../../docs/socket-re
 import { AppError, errorPayload } from '../../lib/app-error.js';
 import type { ErrorCode } from '../../lib/error-catalog.js';
 import type { AppServer, AppSocket } from '../../sockets/events.js';
-import { idSchema, roomIdPayloadSchema } from '../../sockets/payloads.js';
+import { clientTempIdSchema, idSchema, readClientTempId, roomIdPayloadSchema } from '../../sockets/payloads.js';
 import { extractErrorPayload } from '../../sockets/socket-errors.js';
 import { runSocketHandler } from '../../sockets/socket-handler.js';
 import { socketLocale } from '../../sockets/socket-locale.js';
@@ -15,7 +15,7 @@ import { LINK_PREVIEW_ENCRYPTED_LIMITS } from '../link-preview/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
 import type { UserService } from '../users/index.js';
 import { emitMessageUpdate, emitReactionsUpdate } from './message.broadcast.js';
-import { broadcastSentMessage, clientTempIdSchema, guardEncryptedSend, INITIAL_MESSAGES_LIMIT, readClientTempId, type OnMessageSentHook } from './message.dispatch.js';
+import { broadcastSentMessage, guardEncryptedSend, INITIAL_MESSAGES_LIMIT, type OnMessageSentHook } from './message.dispatch.js';
 import { readEncryptedFieldKeyId } from './message.encrypted-fields.js';
 import { parseMentionedUserIds } from './message.mentions.js';
 import type { MessageRateLimiter } from './message.rate-limiter.js';

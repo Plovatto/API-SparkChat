@@ -32,6 +32,7 @@ import {
   type SfuTrackKind,
   type SfuTrackRecord,
   type SimulcastLayer,
+  type SourcesListener,
 } from './group-call.types.js';
 import { isSessionGone, SFU_MAX_TRACKS_PER_REQUEST, type SfuProvider, type SfuSessionTrack, type SfuTrackResult, type SfuTracksResponse } from './sfu-client.js';
 import {
@@ -133,6 +134,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
   private readonly overrunCovered = new Map<string, LeaseCoverage>();
   private readonly restartedAt = new Map<string, number>();
   private maintaining = false;
+  private sourcesListener: SourcesListener = () => undefined;
   private readonly now: () => number;
 
   constructor(
@@ -155,6 +157,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       if (open) {
         this.takeRestartSlot(participant.id);
         await this.closeSession(open);
+        this.sourcesListener(call.id);
       }
       const sessionId = await this.provider(() => this.sfu.newSession());
       await this.repository.insertSession({ id: sessionId, callId: call.id, participantId: participant.id, userId: participant.userId, createdAt: this.now() });
@@ -201,7 +204,6 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
       }
       const session = await this.requireSession(participant);
       const level = await this.requireBelowHardStop();
-      const open = await this.repository.openTracks(session.id);
       const pulls: { item: SfuPullRequest; source: { track: SfuTrackRecord; sessionId: string }; rid: string | null }[] = [];
       for (const item of input.tracks) {
         if (item.userId === participant.userId) {
@@ -211,12 +213,15 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         if (!source) {
           throw AppError.of('groupCall.notFound');
         }
-        const sourceId = source.track.id;
-        if (pulls.some((pull) => pull.source.track.id === sourceId) || open.some((track) => track.direction === 'pull' && track.sourceTrackId === sourceId)) {
+        if (pulls.some((pull) => pull.source.track.id === source.track.id)) {
           throw AppError.of('groupCall.invalidState');
         }
         pulls.push({ item, source, rid: item.kind === 'camera' ? cameraRid(level, item.layer) : null });
       }
+      await this.closeRepeatedPulls(
+        session.id,
+        pulls.map((pull) => pull.source.track.id),
+      );
       this.requireCoverage(participant, await this.repository.openPullCounts(participant.id), videoCount(pulls.map((pull) => pull.item.kind)));
       const response = await this.provider(
         () =>
@@ -278,6 +283,9 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         owned.map((track) => track.id),
         this.now(),
       );
+      if (owned.some((track) => track.direction === 'publish')) {
+        this.sourcesListener(session.callId);
+      }
       const response = await this.provider(() => this.sfu.closeTracks(session.id, mids, offer));
       await this.markResults(owned, response.tracks);
       return negotiation(response);
@@ -403,6 +411,10 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     });
   }
 
+  onSourcesChanged(listener: SourcesListener): void {
+    this.sourcesListener = listener;
+  }
+
   async enforceLevel(): Promise<void> {
     const { level } = await this.budget.snapshot();
     if (!videoAllowed(level)) {
@@ -482,6 +494,19 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     return session;
   }
 
+  private async closeRepeatedPulls(sessionId: string, sourceTrackIds: string[]): Promise<void> {
+    const repeated = (await this.repository.openTracks(sessionId)).filter(
+      (track) => track.direction === 'pull' && track.sourceTrackId !== null && sourceTrackIds.includes(track.sourceTrackId),
+    );
+    if (repeated.length === 0) {
+      return;
+    }
+    await this.forceCloseTracks(sessionId, repeated);
+    if ((await this.repository.openTracks(sessionId)).some((track) => repeated.some((stale) => stale.id === track.id))) {
+      throw AppError.of('groupCall.sfuFailed');
+    }
+  }
+
   private async addPublished(
     session: SfuSessionRecord,
     input: { sessionDescription: SessionDescription; tracks: SfuPublishTrack[] },
@@ -508,6 +533,9 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
     );
     const accepted = matched.flatMap(({ result }) => (result ? [result] : []));
     await this.persistTracks(session, rows, unmatchedMids(response.tracks, accepted));
+    if (rows.length > 0) {
+      this.sourcesListener(session.callId);
+    }
     return { ...negotiation(response), tracks: matched.map(({ track, result }) => ({ mid: track.mid, kind: track.kind, ok: result !== undefined })) };
   }
 

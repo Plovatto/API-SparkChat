@@ -97,6 +97,14 @@ export interface SfuPull {
   publisherTrackName: string;
 }
 
+export interface PublishedSource {
+  userId: string;
+  kind: SfuTrackKind;
+  trackName: string;
+}
+
+export type SourcesListener = (callId: string) => void;
+
 export interface CountedPull {
   track: SfuTrackRecord;
   sourceClosing: boolean;
@@ -156,4 +164,5 @@ export interface GroupCallMediaControl {
   runMaintenance(liveCalls: MaintainedCall[], options?: { serialize?: CallSerializer }): Promise<MediaMaintenanceResult>;
   closeLeftovers(): Promise<void>;
   maintainLeftovers(): Promise<void>;
+  onSourcesChanged(listener: SourcesListener): void;
 }

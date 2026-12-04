@@ -25,6 +25,7 @@ import {
   type NewSfuTrack,
   type ParticipantLease,
   type ParticipantLeaveReason,
+  type PublishedSource,
   type SfuPull,
   type SfuSessionRecord,
   type SfuTrackDirection,
@@ -59,6 +60,20 @@ const sourceTracks = alias(groupCallTracks, 'source_tracks');
 
 function openSession() {
   return and(isNull(groupCallSfuSessions.closedAt), isNull(groupCallSfuSessions.closeRequestedAt));
+}
+
+function openPublishedIn(callId: string) {
+  return and(
+    eq(groupCallTracks.callId, callId),
+    eq(groupCallTracks.direction, 'publish'),
+    isNull(groupCallTracks.closedAt),
+    isNull(groupCallTracks.closeRequestedAt),
+    eq(groupCallSfuSessions.callId, callId),
+    openSession(),
+    eq(groupCallParticipants.callId, callId),
+    eq(groupCallParticipants.userId, groupCallSfuSessions.userId),
+    isNull(groupCallParticipants.leftAt),
+  );
 }
 
 function countedPullsOf(participantId: string) {
@@ -573,24 +588,21 @@ export class GroupCallRepository implements SfuUsageSource {
       .from(groupCallTracks)
       .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
       .innerJoin(groupCallParticipants, eq(groupCallParticipants.id, groupCallSfuSessions.participantId))
-      .where(
-        and(
-          eq(groupCallTracks.callId, callId),
-          eq(groupCallTracks.direction, 'publish'),
-          eq(groupCallTracks.kind, kind),
-          isNull(groupCallTracks.closedAt),
-          isNull(groupCallTracks.closeRequestedAt),
-          eq(groupCallSfuSessions.callId, callId),
-          eq(groupCallSfuSessions.userId, userId),
-          openSession(),
-          eq(groupCallParticipants.callId, callId),
-          eq(groupCallParticipants.userId, userId),
-          isNull(groupCallParticipants.leftAt),
-        ),
-      )
+      .where(and(openPublishedIn(callId), eq(groupCallTracks.kind, kind), eq(groupCallSfuSessions.userId, userId)))
       .orderBy(desc(groupCallTracks.createdAt))
       .limit(1);
     return row ? { track: toTrackRecord(row.track), sessionId: row.sessionId } : null;
+  }
+
+  async openSources(callId: string): Promise<PublishedSource[]> {
+    const rows = await this.db
+      .select({ userId: groupCallSfuSessions.userId, kind: groupCallTracks.kind, trackName: groupCallTracks.trackName })
+      .from(groupCallTracks)
+      .innerJoin(groupCallSfuSessions, eq(groupCallSfuSessions.id, groupCallTracks.sessionId))
+      .innerJoin(groupCallParticipants, eq(groupCallParticipants.id, groupCallSfuSessions.participantId))
+      .where(openPublishedIn(callId))
+      .orderBy(asc(groupCallTracks.createdAt), sql`${groupCallTracks}.rowid`);
+    return rows.map((row) => ({ ...row, kind: row.kind as SfuTrackKind }));
   }
 
   async openScreenOwner(callId: string): Promise<string | null> {
