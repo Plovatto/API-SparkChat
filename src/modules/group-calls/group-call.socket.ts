@@ -28,7 +28,7 @@ const groupMediaStateSchema = mediaStateSchema
 const heartbeatPayloadSchema = z.object({
   callId: callIdSchema,
   device: deviceSchema,
-  relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho na conexão direta. false revoga as credenciais TURN dele nesta chamada' }),
+  relayed: z.boolean().optional().openapi({ description: 'Current media route of this device in the direct topology. true counts relay time and false pauses the count; the TURN credentials stay valid while the device is in the direct call' }),
   media: groupMediaStateSchema.optional(),
 });
 const syncPayloadSchema = z.object({ device: deviceSchema.optional() }).optional();
@@ -176,10 +176,14 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   });
 
   socket.on('group-call:heartbeat', (payload) => {
-    handle('group-call:heartbeat', (actor) => {
-      const { callId, device, relayed, media } = heartbeatPayloadSchema.parse(payload);
-      return groupCallService.heartbeat(actor, { callId, device, ...(relayed === undefined ? {} : { relayed }), ...(media ? { media: { ...media, screen: media.screen === true } } : {}) });
-    });
+    handle(
+      'group-call:heartbeat',
+      (actor) => {
+        const { callId, device, relayed, media } = heartbeatPayloadSchema.parse(payload);
+        return groupCallService.heartbeat(actor, { callId, device, ...(relayed === undefined ? {} : { relayed }), ...(media ? { media: { ...media, screen: media.screen === true } } : {}) });
+      },
+      { barrier: !groupCallService.holdsCall(socket.id) },
+    );
   });
 
   socket.on('group-call:sync', (payload) => {
@@ -190,7 +194,7 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   });
 
   socket.on('group-call:signal', (payload) => {
-    handle('group-call:signal', (actor) => groupCallService.signal(actor, signalPayloadSchema.parse(payload)));
+    handle('group-call:signal', (actor) => groupCallService.signal(actor, signalPayloadSchema.parse(payload)), { lane: 'signal' });
   });
 
   socket.on('group-call:keys', (payload) => {
@@ -219,9 +223,13 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   });
 
   socket.on('group-call:ice-servers', (payload) => {
-    handle('group-call:ice-servers', async (actor) => {
-      const result = await groupCallService.iceServers(actor, callIdPayloadSchema.parse(payload).callId);
-      socket.emit('group-call:ice-servers-result', result);
-    });
+    handle(
+      'group-call:ice-servers',
+      async (actor) => {
+        const result = await groupCallService.iceServers(actor, callIdPayloadSchema.parse(payload).callId);
+        socket.emit('group-call:ice-servers-result', result);
+      },
+      { barrier: false },
+    );
   });
 }

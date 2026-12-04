@@ -8,6 +8,7 @@ import {
   quotaLevel,
   RealtimeCommitmentRepository,
   RealtimeQuota,
+  RENEWAL_METER_MAX_AGE_MS,
   type UsageMeter,
 } from '@/modules/realtime-quota/index.js';
 import { createTestDb } from './support/create-test-db.js';
@@ -204,6 +205,22 @@ describe('measured usage', () => {
     expect(await quota.snapshot()).toMatchObject({ healthy: true, usedBytes: GB });
     current += 2 * 60_000;
     expect((await quota.snapshot()).healthy).toBe(false);
+  });
+
+  it('lets renewals of admitted calls commit for thirty minutes of meter outage under the same hard stop', async () => {
+    let current = NOW;
+    const measuredBytes = vi.fn<UsageMeter['measuredBytes']>().mockResolvedValueOnce(890 * GB).mockRejectedValue(new Error('down'));
+    const { quota } = await setup({ meter: { measuredBytes }, now: () => current });
+    await quota.snapshot();
+    current += RENEWAL_METER_MAX_AGE_MS;
+    expect(await quota.snapshot()).toMatchObject({ healthy: false, renewable: true });
+    expect(await quota.commit(USER, GB, HOUR_MS)).toBeNull();
+    expect(await quota.commit(USER, 10 * GB + 1, HOUR_MS, 'turn', { renewal: true })).toBeNull();
+    expect(await quota.commit(USER, 10 * GB, HOUR_MS, 'turn', { renewal: true })).not.toBeNull();
+    expect(await quota.commit(USER, 1, HOUR_MS, 'sfu', { renewal: true })).toBeNull();
+    current += 60_000;
+    expect(await quota.snapshot()).toMatchObject({ renewable: false });
+    expect(await quota.commit('user-b', 1, HOUR_MS, 'turn', { renewal: true })).toBeNull();
   });
 
   it('asks the meter for the last 31 calendar days at most once a minute', async () => {

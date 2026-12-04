@@ -11,8 +11,9 @@ import { CallRateLimiter } from '@/modules/calls/call.rate-limiter.js';
 import { transition, type CallEvent } from '@/modules/calls/call.state.js';
 import { MAX_CALL_DURATION_MS, TURN_TTL_SECONDS } from '@/modules/calls/call.types.js';
 import type { CallRecord, CallState } from '@/modules/calls/call.types.js';
-import { createCloudflareTurnProvider, stripPort53 } from '@/modules/calls/turn-credentials.js';
-import { RealtimeCommitmentRepository, RealtimeQuota } from '@/modules/realtime-quota/index.js';
+import { CREDENTIAL_REUSE_MIN_REMAINING_MS, RETIRED_CREDENTIAL_GRACE_MS, TurnCredentialStore } from '@/modules/calls/turn-credential-store.js';
+import { createCloudflareTurnProvider, revokeRetiredUsernames, stripPort53 } from '@/modules/calls/turn-credentials.js';
+import { RealtimeCommitmentRepository, RealtimeQuota, type UsageMeter } from '@/modules/realtime-quota/index.js';
 import { createTestDb } from './support/create-test-db.js';
 import { measuring } from './support/usage-meter.js';
 
@@ -166,17 +167,21 @@ describe('call rate limiter', () => {
     expect(limiter.trySignal('call-1')).toBe(true);
   });
 
-  it('spaces and caps ice server requests per user and call', () => {
+  it('spaces ice server requests by two seconds and allows a burst of four per user and call, refilled once a minute', () => {
     let now = 0;
     const limiter = new CallRateLimiter(() => now);
     expect(limiter.tryIceServers('c', 'u')).toBe(true);
     expect(limiter.tryIceServers('c', 'u')).toBe(false);
     expect(limiter.tryIceServers('c', 'v')).toBe(true);
-    for (let i = 0; i < 9; i += 1) {
-      now += 11_000;
+    for (let i = 0; i < 3; i += 1) {
+      now += 2_000;
       expect(limiter.tryIceServers('c', 'u')).toBe(true);
     }
-    now += 11_000;
+    now += 2_000;
+    expect(limiter.tryIceServers('c', 'u')).toBe(false);
+    now = 60_000;
+    expect(limiter.tryIceServers('c', 'u')).toBe(true);
+    now += 2_000;
     expect(limiter.tryIceServers('c', 'u')).toBe(false);
     limiter.forgetCall('c');
     expect(limiter.tryIceServers('c', 'u')).toBe(false);
@@ -230,7 +235,23 @@ describe('call budget snapshot', () => {
 
   it('reports a missing meter as unhealthy and keeps the relay unavailable', async () => {
     const quota = new RealtimeQuota(new RealtimeCommitmentRepository(await createTestDb()));
-    expect(await new CallBudget(quota).snapshot()).toMatchObject({ level: 'normal', healthy: false, relayAvailable: false });
+    expect(await new CallBudget(quota).snapshot()).toMatchObject({ level: 'normal', healthy: false, relayAvailable: false, renewalAvailable: false });
+  });
+
+  it('keeps renewals for admitted calls available for thirty minutes of meter outage while refusing new relay', async () => {
+    let now = 0;
+    const measuredBytes = vi.fn<UsageMeter['measuredBytes']>().mockResolvedValueOnce(0).mockRejectedValue(new Error('down'));
+    const quota = new RealtimeQuota(new RealtimeCommitmentRepository(await createTestDb()), { now: () => now, meter: { measuredBytes } });
+    const budget = new CallBudget(quota, () => now);
+    expect(await budget.snapshot()).toMatchObject({ relayAvailable: true, renewalAvailable: true });
+    now = 20 * 60_000;
+    expect(await budget.snapshot()).toMatchObject({ healthy: false, relayAvailable: false, renewalAvailable: true });
+    expect(await budget.commitRelay('u')).toBeNull();
+    expect(await budget.commitRelay('u', { renewal: true })).not.toBeNull();
+    now = 31 * 60_000;
+    budget.invalidate();
+    expect(await budget.snapshot()).toMatchObject({ relayAvailable: false, renewalAvailable: false });
+    expect(await budget.commitRelay('u', { renewal: true })).toBeNull();
   });
 });
 
@@ -369,13 +390,13 @@ describe('turn credentials for long healthy calls', () => {
 
     const burst = new CallRateLimiter(() => now);
     let granted = 0;
-    for (let i = 0; i < 40; i += 1) {
-      now += 11_000;
+    for (let i = 0; i < 20; i += 1) {
+      now += 2_000;
       if (burst.tryIceServers('d', 'u')) {
         granted += 1;
       }
     }
-    expect(granted).toBe(10);
+    expect(granted).toBe(4);
   });
 });
 
@@ -402,5 +423,59 @@ describe('ice servers bypass after a transfer', () => {
     expect(limiter.tryIceServers('c', 'u', 'old')).toBe(false);
     expect(limiter.tryIceServers('c', 'u', 'new')).toBe(true);
     expect(limiter.tryIceServers('c', 'u', 'new')).toBe(false);
+  });
+
+  it('lets a takeover skip an empty bucket but never the daily cap', () => {
+    let now = 0;
+    const limiter = new CallRateLimiter(() => now);
+    for (let i = 0; i < 4; i += 1) {
+      expect(limiter.tryIceServers('c', 'u', 'old')).toBe(true);
+      now += 2_000;
+    }
+    expect(limiter.tryIceServers('c', 'u', 'old')).toBe(false);
+    limiter.allowNextIceServers('c', 'u', 'new');
+    expect(limiter.tryIceServers('c', 'u', 'new')).toBe(true);
+
+    for (let call = 0; call < 200; call += 1) {
+      now += 1_000;
+      limiter.tryIceServers(`d${call}`, 'u');
+    }
+    limiter.allowNextIceServers('c', 'u', 'newest');
+    expect(limiter.tryIceServers('c', 'u', 'newest')).toBe(false);
+  });
+});
+
+describe('held turn credentials', () => {
+  const credential = (username: string) => ({ username, iceServers: [{ urls: ['turn:turn.cloudflare.com:3478'], username, credential: 'secret' }] });
+
+  it('offers a held credential again only while it outlives the next client refresh', () => {
+    const store = new TurnCredentialStore<string>((owner) => owner);
+    const expiresAtMs = TURN_TTL_SECONDS * 1000;
+    store.hold('a', credential('u1'), expiresAtMs);
+    expect(store.reusable('a', 0)?.credential.username).toBe('u1');
+    expect(store.reusable('a', expiresAtMs - CREDENTIAL_REUSE_MIN_REMAINING_MS)?.expiresAtMs).toBe(expiresAtMs);
+    expect(store.reusable('a', expiresAtMs - CREDENTIAL_REUSE_MIN_REMAINING_MS + 1)).toBeNull();
+    expect(store.reusable('b', 0)).toBeNull();
+    store.forget('a');
+    expect(store.reusable('a', 0)).toBeNull();
+  });
+
+  it('hands retired usernames back only after the grace period and drops them when the owner is forgotten', () => {
+    const store = new TurnCredentialStore<{ id: string }>((owner) => owner.id);
+    store.retire({ id: 'a' }, ['old-a'], 0);
+    store.retire({ id: 'b' }, ['old-b'], 0);
+    store.retire({ id: 'c' }, [], 0);
+    expect(store.takeDue(RETIRED_CREDENTIAL_GRACE_MS - 1)).toEqual([]);
+    store.forget({ id: 'b' });
+    expect(store.takeDue(RETIRED_CREDENTIAL_GRACE_MS)).toEqual([{ owner: { id: 'a' }, usernames: ['old-a'] }]);
+    expect(store.takeDue(RETIRED_CREDENTIAL_GRACE_MS * 2)).toEqual([]);
+  });
+
+  it('revokes only retired usernames still stored and keeps the ones whose revocation failed', async () => {
+    const revoke = vi.fn((username: string) => (username === 'stuck' ? Promise.reject(new Error('down')) : Promise.resolve()));
+    const provider = { generate: vi.fn(), revoke };
+    expect(await revokeRetiredUsernames(provider, 'new,old,stuck', ['old', 'stuck', 'gone'])).toEqual(['new', 'stuck']);
+    expect(revoke.mock.calls.map(([username]) => username)).toEqual(['old', 'stuck']);
+    expect(await revokeRetiredUsernames(provider, 'new', ['old'])).toBeNull();
   });
 });

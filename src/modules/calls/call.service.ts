@@ -3,6 +3,7 @@ import type { BatchItem } from 'drizzle-orm/batch';
 import { logger } from '../../config/logger.js';
 import { isUniqueViolation } from '../../database/unique-violation.js';
 import { AppError } from '../../lib/app-error.js';
+import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
 import type { AppServer } from '../../sockets/events.js';
 import { emitToUser, isUserSocket, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
 import { INITIAL_MESSAGES_LIMIT, systemEvent, type MessageService } from '../messages/index.js';
@@ -34,12 +35,13 @@ import {
   type IceServer,
 } from './call.types.js';
 import { SignalQueue } from './call.signal-queue.js';
+import { TurnCredentialStore, type HeldCredential } from './turn-credential-store.js';
 import {
   issueCommittedCredential,
+  revokeRetiredUsernames,
   revokeUsernames,
   splitUsernames,
   STUN_ONLY_SERVERS,
-  type TurnCredential,
   type TurnProvider,
 } from './turn-credentials.js';
 
@@ -110,6 +112,11 @@ interface SocketBindings {
   callee?: string;
 }
 
+interface CredentialOwner {
+  callId: string;
+  role: CallRole;
+}
+
 function roleOf(call: CallRecord, userId: string): CallRole | null {
   if (call.callerId === userId) {
     return 'caller';
@@ -132,6 +139,9 @@ export class CallService {
   private readonly socketDevices = new Map<string, string>();
   private readonly boundDevices = new Map<string, Partial<Record<CallRole, string>>>();
   private readonly groupCapable = new Map<string, Partial<Record<CallRole, GroupCapableSocket>>>();
+  private readonly liveCalls = new Map<string, CallRecord>();
+  private readonly credentials = new TurnCredentialStore<CredentialOwner>(credentialKey);
+  private readonly issuance = new KeyedSerialQueue();
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly graceUntil: number;
@@ -244,6 +254,7 @@ export class CallService {
     this.expirePendingTransfers();
     await this.sweepOpenCalls();
     await this.sweepCredentials();
+    await this.revokeRetiredCredentials();
     await this.enforceQuota();
     this.limiter.purge();
   }
@@ -525,13 +536,14 @@ export class CallService {
     this.clearPendingTransfer(call.id);
     const previous = this.boundSocket(call, movingRole);
     this.forgetMedia(call.id, movingRole);
+    this.signalQueue.drop(call.id, movingRole);
     await this.takeOver(call, movingRole, pending.socketId);
-    this.limiter.allowNextIceServers(call.id, roleUserId(call, movingRole), pending.socketId);
     if (previous !== undefined && previous !== pending.socketId) {
       this.io.to(previous).emit('call:transferred', { callId: call.id });
     }
     this.io.to(pending.socketId).emit('call:transfer-accepted', { callId: call.id, envelope: input.envelope });
-    const oldUsernames = splitUsernames(movingRole === 'caller' ? call.turnUsername : call.calleeTurnUsername);
+    this.credentials.forget({ callId: call.id, role: movingRole });
+    const oldUsernames = splitUsernames(turnUsernamesOf(call, movingRole));
     if (this.turnProvider && oldUsernames.length > 0) {
       void revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
     }
@@ -546,7 +558,7 @@ export class CallService {
     this.requireEnabled();
     assertEnvelopeSize(input.envelope);
 
-    const call = await this.requireParticipant(input.callId, actor.userId);
+    const call = this.boundLiveCall(input.callId, actor) ?? (await this.requireParticipant(input.callId, actor.userId));
     const role = roleOf(call, actor.userId);
     if (!role || peerOf(call, role) !== input.to) {
       throw AppError.of('call.notAllowed');
@@ -564,14 +576,36 @@ export class CallService {
     if (role === 'callee' && call.state === 'accepted') {
       await this.repository.markActive(call.id);
     }
+    this.rememberLiveCall(call, role === 'callee' ? 'active' : call.state);
 
     const peerRole = peerRoleOf(role);
     const payload = { callId: call.id, from: actor.userId, envelope: input.envelope };
     const peerSocket = this.boundSocket(call, peerRole);
     const reachable = peerSocket !== undefined && isUserSocket(this.io, peerSocket, roleUserId(call, peerRole)) ? peerSocket : null;
-    this.signalQueue.deliver(peerRole, payload, { socketId: reachable, lastBeatAt: this.lastBeatOf(call, peerRole), now: this.now() }, (socketId) => {
+    this.signalQueue.deliver(peerRole, payload, { socketId: reachable, now: this.now() }, (socketId) => {
       this.io.to(socketId).emit('call:signal', payload);
     });
+  }
+
+  isBoundTo(callId: string, socketId: string): boolean {
+    const bindings = this.bindings.get(callId);
+    return bindings?.caller === socketId || bindings?.callee === socketId;
+  }
+
+  holdsCall(socketId: string): boolean {
+    return [...this.bindings.keys()].some((callId) => this.isBoundTo(callId, socketId));
+  }
+
+  private boundLiveCall(callId: string, actor: CallActor): CallRecord | null {
+    const call = this.liveCalls.get(callId);
+    const role = call ? roleOf(call, actor.userId) : null;
+    return call && role && this.bindings.get(callId)?.[role] === actor.socketId ? call : null;
+  }
+
+  private rememberLiveCall(call: CallRecord, state: CallRecord['state']): void {
+    if (this.bindings.has(call.id)) {
+      this.liveCalls.set(call.id, { ...call, state });
+    }
   }
 
   async heartbeat(actor: CallActor, callId: string, relayed?: boolean, media?: CallMediaState, groups?: true): Promise<void> {
@@ -600,10 +634,19 @@ export class CallService {
       this.signalQueue.drop(call.id, role);
       await this.rememberMedia(call, role, actor.socketId, media);
       await this.repository.touchHeartbeat(callId, this.nowIso());
-      if (relayed === false) {
-        await this.dropRelayCredentials(call, role);
+      if (relayed !== undefined) {
+        await this.followRelayRoute(call, role, relayed);
       }
     }
+  }
+
+  private async followRelayRoute(call: CallRecord, role: CallRole, relayed: boolean): Promise<void> {
+    const open = (role === 'caller' ? call.callerRelaySince : call.calleeRelaySince) !== null;
+    const holding = splitUsernames(turnUsernamesOf(call, role)).length > 0;
+    if (relayed ? open || !holding : !open) {
+      return;
+    }
+    await this.repository.setRelayWindow(call.id, role, relayed, this.nowIso());
   }
 
   private noteGroupCapable(callId: string, role: CallRole, socketId: string, groups: true | undefined): void {
@@ -712,6 +755,12 @@ export class CallService {
   }
 
   private async takeOver(call: CallRecord, role: CallRole, socketId: string): Promise<void> {
+    if (this.boundSocket(call, role) !== socketId) {
+      this.limiter.allowNextIceServers(call.id, roleUserId(call, role), socketId);
+      if (!this.isSameDevice(call, role, socketId)) {
+        this.signalQueue.drop(call.id, role);
+      }
+    }
     const bindings = this.bindings.get(call.id) ?? {};
     bindings[role] = socketId;
     this.bindings.set(call.id, bindings);
@@ -788,39 +837,51 @@ export class CallService {
     }
 
     const snapshot = await this.budget.snapshot();
-    const expiresAt = new Date(this.now() + TURN_TTL_SECONDS * 1000).toISOString();
-    const stunOnly = (): IceServersResult => ({
+    const stunOnly = (): IceServersResult => {
+      if (input.protectIp) {
+        throw AppError.of('call.relayUnavailable');
+      }
+      return {
+        callId: call.id,
+        iceServers: STUN_ONLY_SERVERS,
+        expiresAt: new Date(this.now() + TURN_TTL_SECONDS * 1000).toISOString(),
+        relayOnly: false,
+        degrade: snapshot.degrade,
+      };
+    };
+    const relayed = ({ credential, expiresAtMs }: HeldCredential): IceServersResult => ({
       callId: call.id,
-      iceServers: STUN_ONLY_SERVERS,
-      expiresAt,
-      relayOnly: false,
+      iceServers: credential.iceServers,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      relayOnly: input.protectIp,
       degrade: snapshot.degrade,
     });
 
     const provider = this.turnProvider;
-    const userExhausted = provider !== null && snapshot.relayAvailable && (await this.userRelayExhausted(actor.userId));
-    if (!provider || !snapshot.relayAvailable || userExhausted) {
-      if (input.protectIp) {
-        throw AppError.of('call.relayUnavailable');
-      }
+    if (!provider || snapshot.exhausted) {
       return stunOnly();
     }
-
-    const credential = await this.issueCredential(provider, call, role);
-    if (!credential) {
-      if (input.protectIp) {
-        throw AppError.of('call.relayUnavailable');
+    const owner = { callId: call.id, role };
+    const outcome = await this.issuance.run(credentialKey(owner), async (): Promise<HeldCredential | null> => {
+      const current = await this.repository.findById(call.id);
+      if (!current || !isLiveState(current.state)) {
+        throw AppError.of('call.invalidState');
       }
-      return stunOnly();
-    }
-
-    return {
-      callId: call.id,
-      iceServers: credential.iceServers,
-      expiresAt,
-      relayOnly: input.protectIp,
-      degrade: snapshot.degrade,
-    };
+      if (await this.userRelayExhausted(actor.userId)) {
+        await this.dropRelayCredentials(current, role);
+        return null;
+      }
+      const held = this.credentials.reusable(owner, this.now());
+      if (held) {
+        return held;
+      }
+      const renewal = splitUsernames(turnUsernamesOf(current, role)).length > 0;
+      if (!(renewal ? snapshot.renewalAvailable : snapshot.relayAvailable)) {
+        return null;
+      }
+      return this.issueCredential(provider, current, role, renewal);
+    });
+    return outcome ? relayed(outcome) : stunOnly();
   }
 
   private requireEnabled(): void {
@@ -892,6 +953,9 @@ export class CallService {
     this.clearPendingTransfer(call.id);
     this.ringingInvites.delete(call.id);
     this.signalQueue.delete(call.id);
+    this.liveCalls.delete(call.id);
+    this.credentials.forget({ callId: call.id, role: 'caller' });
+    this.credentials.forget({ callId: call.id, role: 'callee' });
     this.limiter.forgetCall(call.id);
 
     const payload = { callId: call.id, reason: call.endReason ?? 'failed', endedAt: call.endedAt ?? this.nowIso() };
@@ -950,21 +1014,44 @@ export class CallService {
     }
   }
 
-  private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole): Promise<TurnCredential | null> {
-    const credential = await issueCommittedCredential(provider, this.budget, roleUserId(call, role), TURN_TTL_SECONDS);
+  private async issueCredential(provider: TurnProvider, call: CallRecord, role: CallRole, renewal: boolean): Promise<HeldCredential | null> {
+    const expiresAtMs = this.now() + TURN_TTL_SECONDS * 1000;
+    const credential = await issueCommittedCredential(provider, this.budget, roleUserId(call, role), TURN_TTL_SECONDS, { renewal });
     if (!credential) {
       return null;
     }
 
-    const previous = splitUsernames(role === 'caller' ? call.turnUsername : call.calleeTurnUsername);
-    const stillPending = previous.length > 0 ? await revokeUsernames(provider, previous) : [];
-    const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...stillPending].join(','), this.nowIso());
+    const previous = splitUsernames(turnUsernamesOf(call, role));
+    const recorded = await this.repository.recordTurnIssued(call.id, role, [credential.username, ...previous].join(','), this.nowIso());
     this.budget.invalidate();
     if (!recorded) {
       await provider.revoke(credential.username).catch(() => undefined);
       throw AppError.of('call.invalidState');
     }
-    return credential;
+    const owner = { callId: call.id, role };
+    this.credentials.hold(owner, credential, expiresAtMs);
+    this.credentials.retire(owner, previous, this.now());
+    return { credential, expiresAtMs };
+  }
+
+  private async revokeRetiredCredentials(): Promise<void> {
+    const provider = this.turnProvider;
+    for (const { owner, usernames } of this.credentials.takeDue(this.now())) {
+      if (!provider) {
+        continue;
+      }
+      await this.issuance.run(credentialKey(owner), async () => {
+        const call = await this.repository.findById(owner.callId);
+        if (!call || !isLiveState(call.state)) {
+          return;
+        }
+        const stored = turnUsernamesOf(call, owner.role);
+        const remaining = await revokeRetiredUsernames(provider, stored, usernames);
+        if (stored !== null && remaining !== null) {
+          await this.repository.closeRelayWindow(call.id, owner.role, this.nowIso(), stored, remaining.length > 0 ? remaining.join(',') : null);
+        }
+      });
+    }
   }
 
   async enforceQuota(): Promise<void> {
@@ -978,11 +1065,11 @@ export class CallService {
   }
 
   private async dropRelayCredentials(call: CallRecord, role: CallRole): Promise<void> {
+    this.credentials.forget({ callId: call.id, role });
     const provider = this.turnProvider;
-    const stored = role === 'caller' ? call.turnUsername : call.calleeTurnUsername;
+    const stored = turnUsernamesOf(call, role);
     const usernames = splitUsernames(stored);
-    const since = role === 'caller' ? call.callerRelaySince : call.calleeRelaySince;
-    if (!provider || stored === null || usernames.length === 0 || since === null) {
+    if (!provider || stored === null || usernames.length === 0) {
       return;
     }
     const failed = await revokeUsernames(provider, usernames);
@@ -1130,6 +1217,14 @@ export function privateCallPeer(roomService: RoomService, room: RoomRecord, user
 
 function roleUserId(call: CallRecord, role: CallRole): string {
   return role === 'caller' ? call.callerId : call.calleeId;
+}
+
+function credentialKey({ callId, role }: CredentialOwner): string {
+  return `${callId}:${role}`;
+}
+
+function turnUsernamesOf(call: CallRecord, role: CallRole): string | null {
+  return role === 'caller' ? call.turnUsername : call.calleeTurnUsername;
 }
 
 function assertEnvelopeSize(envelope: string): void {

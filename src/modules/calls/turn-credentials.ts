@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { logger } from '../../config/logger.js';
+import type { CommitOptions } from '../realtime-quota/index.js';
 import type { CallBudget } from './call-budget.js';
 import type { IceServer } from './call.types.js';
 
@@ -94,10 +95,16 @@ export function createCloudflareTurnProvider({ keyId, apiToken, fetchImpl = fetc
   };
 }
 
-export async function issueCommittedCredential(provider: TurnProvider, budget: CallBudget, userId: string, ttlSeconds: number): Promise<TurnCredential | null> {
+export async function issueCommittedCredential(
+  provider: TurnProvider,
+  budget: CallBudget,
+  userId: string,
+  ttlSeconds: number,
+  options: CommitOptions = {},
+): Promise<TurnCredential | null> {
   let commitmentId: string | null = null;
   try {
-    commitmentId = await budget.commitRelay(userId);
+    commitmentId = await budget.commitRelay(userId, options);
     if (!commitmentId) {
       return null;
     }
@@ -120,6 +127,16 @@ export async function revokeUsernames(provider: TurnProvider, usernames: string[
 
 export function splitUsernames(stored: string | null): string[] {
   return stored ? stored.split(',').filter((name) => name.length > 0) : [];
+}
+
+export async function revokeRetiredUsernames(provider: TurnProvider, stored: string | null, retired: string[]): Promise<string[] | null> {
+  const current = splitUsernames(stored);
+  const pending = retired.filter((name) => current.includes(name));
+  if (pending.length === 0) {
+    return null;
+  }
+  const failed = await revokeUsernames(provider, pending);
+  return current.filter((name) => !pending.includes(name) || failed.includes(name));
 }
 
 function describeError(err: unknown): string {

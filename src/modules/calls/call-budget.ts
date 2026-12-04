@@ -1,4 +1,4 @@
-import type { QuotaLevel, RealtimeQuota } from '../realtime-quota/index.js';
+import type { CommitOptions, QuotaLevel, RealtimeQuota } from '../realtime-quota/index.js';
 import { TURN_TTL_SECONDS, type CallDegrade, type CallRecord, type CallRole } from './call.types.js';
 
 export const BITRATE_CEILING_BYTES_PER_SECOND = 1_500_000 / 8;
@@ -22,6 +22,7 @@ const DEGRADE_BY_LEVEL: Record<QuotaLevel, CallDegrade> = {
 export interface BudgetSnapshot {
   degrade: CallDegrade;
   relayAvailable: boolean;
+  renewalAvailable: boolean;
   exhausted: boolean;
   usedBytes: number;
   level: QuotaLevel;
@@ -74,15 +75,23 @@ export class CallBudget {
       return this.cached.snapshot;
     }
 
-    const { level, healthy, usedBytes } = await this.quota.snapshot();
+    const { level, healthy, renewable, usedBytes } = await this.quota.snapshot();
     const exhausted = level === 'exhausted';
-    const snapshot = { degrade: DEGRADE_BY_LEVEL[level], relayAvailable: healthy && !exhausted, exhausted, usedBytes, level, healthy };
+    const snapshot = {
+      degrade: DEGRADE_BY_LEVEL[level],
+      relayAvailable: healthy && !exhausted,
+      renewalAvailable: renewable && !exhausted,
+      exhausted,
+      usedBytes,
+      level,
+      healthy,
+    };
     this.cached = { snapshot, at: current };
     return snapshot;
   }
 
-  async commitRelay(userId: string): Promise<string | null> {
-    const id = await this.quota.commit(userId, RELAY_CREDENTIAL_BYTES, RELAY_COMMITMENT_MS);
+  async commitRelay(userId: string, options: CommitOptions = {}): Promise<string | null> {
+    const id = await this.quota.commit(userId, RELAY_CREDENTIAL_BYTES, RELAY_COMMITMENT_MS, 'turn', options);
     this.invalidate();
     return id;
   }

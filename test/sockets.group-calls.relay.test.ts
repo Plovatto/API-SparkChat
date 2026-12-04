@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listSocketEvents } from '@/docs/socket-registry.js';
 import { groupCallParticipants } from '@/database/schema.js';
 import { MONTHLY_MEDIA_SECONDS_PER_USER, DAILY_MEDIA_SECONDS_PER_USER } from '@/modules/calls/call-budget.js';
-import { SIGNAL_QUEUE_TTL_MS, SIGNAL_STALE_MS } from '@/modules/calls/call.signal-queue.js';
+import { SIGNAL_QUEUE_TTL_MS } from '@/modules/calls/call.signal-queue.js';
 import { MAX_CALL_DURATION_MS, MAX_ENVELOPE_LENGTH } from '@/modules/calls/call.types.js';
+import { RETIRED_CREDENTIAL_GRACE_MS } from '@/modules/calls/turn-credential-store.js';
 import { STUN_ONLY_SERVERS } from '@/modules/calls/turn-credentials.js';
 import { GroupKeyStore } from '@/modules/group-calls/group-call.key-store.js';
 import { MAX_KEY_ENVELOPE_LENGTH, MIGRATION_TIMEOUT_MS, DIRECT_RETURN_DELAY_MS } from '@/modules/group-calls/group-call.types.js';
@@ -24,6 +25,7 @@ import {
   media,
   member,
   meterAt,
+  meterDown,
   migrating,
   newDevice,
   ready,
@@ -45,7 +47,7 @@ interface IceResult {
   degrade: string;
 }
 
-const ICE_COOLDOWN_MS = 10_000;
+const ICE_COOLDOWN_MS = 2_000;
 
 afterEach(closeScenario);
 
@@ -146,9 +148,8 @@ describe('group call direct signalling', () => {
     await vi.waitFor(() => expect(signals).toEqual([{ callId, from: alice.id, envelope: 'queued' }]));
   });
 
-  it('keeps a copy for a silent peer until its next heartbeat', async () => {
+  it('keeps a copy of a delivered signal until the next heartbeat of the peer, in case its socket was half open', async () => {
     const { h, alice, bob, callId } = await directCall();
-    clock.now += SIGNAL_STALE_MS;
     const first = waitForEvent(bob.client, 'group-call:signal');
     alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'stale' });
     await first;
@@ -159,6 +160,41 @@ describe('group call direct signalling', () => {
     const replayed = waitForEvent(returned, 'group-call:signal');
     returned.emit('group-call:heartbeat', { callId, device: bob.device });
     expect(await replayed).toEqual({ callId, from: alice.id, envelope: 'stale' });
+  });
+
+  it('resumes the same device and session right away while the old socket still looks connected, and tells the old socket the call moved', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    const moved = waitForEvent(bob.client, 'group-call:transferred');
+    const { client } = await returnBy(h, bob);
+    expect(await moved).toEqual({ callId });
+    const onOld = collectEvents(bob.client, 'group-call:signal');
+
+    const received = waitForEvent(client, 'group-call:signal');
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'after-resume' });
+    expect(await received).toEqual({ callId, from: alice.id, envelope: 'after-resume' });
+    await settle();
+    expect(onOld).toEqual([]);
+    expect(bob.client.connected).toBe(true);
+    expect((await errorOf(bob.client, 'group-call:signal', { callId, to: alice.id, envelope: 'stale' })).code).toBe('groupCall.notParticipant');
+    expect((await liveRows(h, callId)).map((row) => row.userId).sort()).toEqual([alice.id, bob.id].sort());
+  });
+
+  it('never lets the superseded socket or a heartbeat from another socket take a live participation back', async () => {
+    const { h, alice, bob, callId } = await directCall();
+    const { client } = await returnBy(h, bob);
+    const movedBack = collectEvents(client, 'group-call:transferred');
+
+    expect((await errorOf(bob.client, 'group-call:heartbeat', { callId, device: bob.device })).code).toBe('groupCall.notParticipant');
+    const third = await tab(h, bob);
+    expect((await errorOf(third, 'group-call:heartbeat', { callId, device: bob.device })).code).toBe('groupCall.notParticipant');
+    const resynced = waitForEvent(bob.client, 'group-call:state');
+    bob.client.emit('group-call:sync', { device: bob.device });
+    await resynced;
+
+    const received = waitForEvent(client, 'group-call:signal');
+    alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'still-here' });
+    expect(await received).toEqual({ callId, from: alice.id, envelope: 'still-here' });
+    expect(movedBack).toEqual([]);
   });
 
   it('forgets queued signals after the ttl and after a membership change', async () => {
@@ -540,7 +576,6 @@ describe('group call key replay', () => {
 describe('group call queued signal cleanup', () => {
   it('drops the queued copy on a heartbeat from the bound socket', async () => {
     const { h, alice, bob, callId } = await directCall();
-    clock.now += SIGNAL_STALE_MS;
     const first = waitForEvent(bob.client, 'group-call:signal');
     alice.client.emit('group-call:signal', { callId, to: bob.id, envelope: 'stale' });
     await first;
@@ -613,6 +648,8 @@ describe('group call turn credentials', () => {
 
     expect((await iceServers(alice.client, callId)).iceServers).toEqual(STUN_ONLY_SERVERS);
     expect(turn.generated).toBe(1);
+    expect(turn.revoked).toEqual(['turn-user-1']);
+    expect((await rowOf(h, callId, alice)).turnUsername).toBeNull();
   });
 
   it('returns stun only when 1:1 relay time already used up the limit', async () => {
@@ -670,14 +707,35 @@ describe('group call turn credentials', () => {
     expect(turn.generated).toBe(1);
   });
 
-  it('replaces the previous credential of the participant', async () => {
+  it('hands the same credential back while it still outlives the next client refresh', async () => {
+    const turn = fakeTurn();
+    const { h, alice, callId } = await directCall({ turn });
+    const first = await iceServers(alice.client, callId);
+    clock.now += 15 * 60_000;
+    const again = await iceServers(alice.client, callId);
+
+    expect(again).toEqual(first);
+    expect(turn.generated).toBe(1);
+    expect(turn.revoked).toEqual([]);
+    expect((await rowOf(h, callId, alice)).turnUsername).toBe('turn-user-1');
+  });
+
+  it('replaces the previous credential of the participant only after the new one had time to take over', async () => {
     const turn = fakeTurn();
     const { h, alice, callId } = await directCall({ turn });
     await iceServers(alice.client, callId);
     const since = (await rowOf(h, callId, alice)).relaySince;
-    clock.now += ICE_COOLDOWN_MS;
+    clock.now += 16 * 60_000;
     await iceServers(alice.client, callId);
 
+    expect(turn.revoked).toEqual([]);
+    expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: 'turn-user-2,turn-user-1', relaySince: since });
+
+    clock.now += RETIRED_CREDENTIAL_GRACE_MS - 1;
+    await h.groupCallService.runMaintenance();
+    expect(turn.revoked).toEqual([]);
+    clock.now += 1;
+    await h.groupCallService.runMaintenance();
     expect(turn.revoked).toEqual(['turn-user-1']);
     expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: 'turn-user-2', relaySince: since });
   });
@@ -746,18 +804,39 @@ describe('group call turn credentials', () => {
     expect(turn.revoked).toEqual(['turn-user-2']);
   });
 
-  it('revokes on a direct heartbeat and keeps a relayed one', async () => {
+  it('keeps the credential on a direct heartbeat and only pauses the relay window until a relayed one', async () => {
     const turn = fakeTurn();
     const { h, alice, callId } = await directCall({ turn });
     await iceServers(alice.client, callId);
     await beat(h, alice, callId, true);
     await beat(h, alice, callId);
-    expect(turn.revoked).toEqual([]);
 
     clock.now += 4_000;
     await beat(h, alice, callId, false);
+    expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: 'turn-user-1', relaySince: null, relayMs: 4_000, leftAt: null });
+
+    clock.now += 60_000;
+    await beat(h, alice, callId, false);
+    await beat(h, alice, callId, true);
+    expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: 'turn-user-1', relaySince: new Date(clock.now).toISOString(), relayMs: 4_000 });
+
+    clock.now += 2_000;
+    await leave(alice, callId);
     expect(turn.revoked).toEqual(['turn-user-1']);
-    expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: null, relaySince: null, relayMs: 4_000, leftAt: null });
+    expect(await rowOf(h, callId, alice)).toMatchObject({ turnUsername: null, relaySince: null, relayMs: 6_000 });
+  });
+
+  it('issues a renewal through a meter outage of up to thirty minutes but no first credential', async () => {
+    const turn = fakeTurn();
+    const { h, alice, bob, callId } = await directCall({ turn });
+    await iceServers(alice.client, callId);
+    meterDown();
+    clock.now += 20 * 60_000;
+    h.callBudget.invalidate();
+
+    expect((await iceServers(bob.client, callId)).iceServers).toEqual(STUN_ONLY_SERVERS);
+    expect((await iceServers(alice.client, callId)).iceServers.at(-1)?.username).toBe('turn-user-2');
+    expect(turn.generated).toBe(2);
   });
 
   it('revokes the credential of the device that lost the participation', async () => {

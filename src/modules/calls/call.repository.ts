@@ -33,6 +33,12 @@ function relaySecondsSql(prefix: 'caller' | 'callee', endedAtIso: string): SQL {
   return sql`(${relayMs} + CASE WHEN ${relaySince} IS NOT NULL THEN MAX(0, ROUND((julianday(${endedAtIso}) - julianday(${relaySince})) * 86400000)) ELSE 0 END) / 1000.0`;
 }
 
+function relayColumns(role: CallRole) {
+  return role === 'caller'
+    ? { since: calls.callerRelaySince, username: calls.turnUsername, ms: calls.callerRelayMs }
+    : { since: calls.calleeRelaySince, username: calls.calleeTurnUsername, ms: calls.calleeRelayMs };
+}
+
 function endedRelaySeconds(endedAtIso: string): SQL {
   return sql`(${relaySecondsSql('caller', endedAtIso)}) + (${relaySecondsSql('callee', endedAtIso)})`;
 }
@@ -119,10 +125,8 @@ export class CallRepository {
   }
 
   async closeRelayWindow(id: string, role: CallRole, nowIso: string, expected: string, remaining: string | null): Promise<boolean> {
-    const since = role === 'caller' ? calls.callerRelaySince : calls.calleeRelaySince;
-    const username = role === 'caller' ? calls.turnUsername : calls.calleeTurnUsername;
-    const ms = role === 'caller' ? calls.callerRelayMs : calls.calleeRelayMs;
-    const closed = sql`${ms} + ${elapsedMsSql(since, nowIso)}`;
+    const { since, username, ms } = relayColumns(role);
+    const closed = sql`${ms} + COALESCE(${elapsedMsSql(since, nowIso)}, 0)`;
     const values =
       remaining === null
         ? role === 'caller'
@@ -134,9 +138,26 @@ export class CallRepository {
     const rows = await this.db
       .update(calls)
       .set(values)
-      .where(and(eq(calls.id, id), inArray(calls.state, ['accepted', 'active']), isNotNull(since), eq(username, expected)))
+      .where(and(eq(calls.id, id), inArray(calls.state, ['accepted', 'active']), eq(username, expected)))
       .returning({ id: calls.id });
     return rows.length > 0;
+  }
+
+  async setRelayWindow(id: string, role: CallRole, relayed: boolean, nowIso: string): Promise<void> {
+    const { since, username, ms } = relayColumns(role);
+    const live = and(eq(calls.id, id), inArray(calls.state, ['accepted', 'active']));
+    if (relayed) {
+      await this.db
+        .update(calls)
+        .set(role === 'caller' ? { callerRelaySince: nowIso } : { calleeRelaySince: nowIso })
+        .where(and(live, isNull(since), isNotNull(username)));
+      return;
+    }
+    const closed = sql`${ms} + ${elapsedMsSql(since, nowIso)}`;
+    await this.db
+      .update(calls)
+      .set(role === 'caller' ? { callerRelayMs: closed, callerRelaySince: null } : { calleeRelayMs: closed, calleeRelaySince: null })
+      .where(and(live, isNotNull(since)));
   }
 
   async end(id: string, fromState: CallState | CallState[], reason: CallEndReason, endedAtIso: string, options: EndOptions = {}): Promise<CallRecord | null> {

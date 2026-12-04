@@ -25,6 +25,7 @@ export const ENVELOPE = 'opaque-envelope';
 export const START = Date.UTC(2026, 5, 15, 12, 0, 0);
 export const clock = { now: START };
 let measured = 0;
+let meterFailing = false;
 let harness: Harness | null = null;
 
 export async function closeScenario(): Promise<void> {
@@ -43,8 +44,9 @@ export function newDevice(): string {
 export async function setup(options: { enabled?: boolean; withoutMedia?: boolean; turnProvider?: TurnProvider } = {}): Promise<Harness> {
   clock.now = START;
   measured = 0;
+  meterFailing = false;
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, measuredBytes: () => measured, ...(options.turnProvider ? { turnProvider: options.turnProvider } : {}) },
+    calls: { now: () => clock.now, measuredBytes: readMeter, ...(options.turnProvider ? { turnProvider: options.turnProvider } : {}) },
     groups: { enabled: options.enabled ?? true, ...(options.withoutMedia ? { withoutMedia: true } : {}) },
   });
   harness = h;
@@ -110,7 +112,19 @@ export function ids(state: GroupCallStatePayload | null): string[] {
   return state?.participants.map((participant) => participant.userId) ?? [];
 }
 
+function readMeter(): number {
+  if (meterFailing) {
+    throw new Error('meter down');
+  }
+  return measured;
+}
+
+export function meterDown(): void {
+  meterFailing = true;
+}
+
 export async function meterAt(h: Harness, bytes: number, advanceMs = 61_000): Promise<void> {
+  meterFailing = false;
   measured = bytes;
   clock.now += advanceMs;
   h.callBudget.invalidate();

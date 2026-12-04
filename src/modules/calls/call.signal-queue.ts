@@ -1,6 +1,5 @@
 export const SIGNAL_QUEUE_TTL_MS = 15_000;
 export const SIGNAL_QUEUE_LIMIT = 64;
-export const SIGNAL_STALE_MS = 15_000;
 
 export interface QueuedSignalPayload {
   callId: string;
@@ -10,7 +9,6 @@ export interface QueuedSignalPayload {
 
 export interface SignalDelivery {
   socketId: string | null;
-  lastBeatAt: number;
   now: number;
 }
 
@@ -23,22 +21,18 @@ interface QueuedSignal {
 export class SignalQueue {
   private readonly queues = new Map<string, QueuedSignal[]>();
 
-  deliver(recipient: string, payload: QueuedSignalPayload, { socketId, lastBeatAt, now }: SignalDelivery, send: (socketId: string) => void): void {
+  deliver(recipient: string, payload: QueuedSignalPayload, { socketId, now }: SignalDelivery, send: (socketId: string) => void): void {
     if (socketId !== null) {
       send(socketId);
-      if (now - lastBeatAt < SIGNAL_STALE_MS) {
-        return;
-      }
     }
     this.enqueue(payload.callId, recipient, payload, now);
   }
 
   enqueue(callId: string, recipient: string, payload: QueuedSignalPayload, now: number): void {
     const fresh = (this.queues.get(callId) ?? []).filter((entry) => now - entry.at < SIGNAL_QUEUE_TTL_MS);
-    if (fresh.length < SIGNAL_QUEUE_LIMIT) {
-      fresh.push({ recipient, at: now, payload });
-    }
-    this.queues.set(callId, fresh);
+    fresh.push({ recipient, at: now, payload });
+    const evicted = new Set(fresh.filter((entry) => entry.recipient === recipient).slice(0, -SIGNAL_QUEUE_LIMIT));
+    this.queues.set(callId, fresh.filter((entry) => !evicted.has(entry)));
   }
 
   take(callId: string, recipient: string, now: number): QueuedSignalPayload[] {

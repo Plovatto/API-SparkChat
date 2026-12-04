@@ -29,7 +29,7 @@ const callIdPayloadSchema = z.object({ callId: callIdSchema });
 export const mediaStateSchema = z
   .object({ muted: z.boolean(), camera: z.boolean() })
   .openapi({ description: 'Estado do microfone e da câmera deste aparelho. O servidor só repassa aos outros aparelhos da mesma conta, para que uma troca de aparelho mantenha o mesmo estado' });
-const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Rota atual da mídia deste aparelho. false (conexão direta) faz o servidor revogar as credenciais TURN deste aparelho; um novo call:ice-servers emite outras quando precisar do relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional(), groups: z.literal(true).optional().openapi({ description: 'Enviado só por clientes que sabem virar uma chamada em grupo. Sem ele, este aparelho não pode ser levado para uma chamada em grupo e um convite a partir desta chamada é recusado' }) });
+const heartbeatPayloadSchema = z.object({ callId: callIdSchema, relayed: z.boolean().optional().openapi({ description: 'Current media route of this device. true counts relay time and false (direct connection) pauses the count; the TURN credentials stay valid until the call ends so the device can fall back to the relay' }), media: mediaStateSchema.optional(), device: deviceSchema.optional(), groups: z.literal(true).optional().openapi({ description: 'Enviado só por clientes que sabem virar uma chamada em grupo. Sem ele, este aparelho não pode ser levado para uma chamada em grupo e um convite a partir desta chamada é recusado' }) });
 const hangupPayloadSchema = z.object({ callId: callIdSchema, force: z.boolean().optional() });
 export const signalPayloadSchema = z.object({ callId: callIdSchema, to: z.string().trim().min(1), envelope: envelopeSchema });
 export const relayedSignalSchema = z.object({ callId: callIdSchema, from: z.string(), envelope: envelopeSchema });
@@ -133,11 +133,18 @@ function actorOf(socket: AppSocket): CallActor | null {
 
 const MAX_QUEUED_EVENTS = 64;
 
+export interface SequentialLane {
+  lane?: 'control' | 'signal';
+  barrier?: boolean;
+}
+
 export function createSequentialHandler(socket: AppSocket) {
-  let tail: Promise<void> = Promise.resolve();
+  let controlTail: Promise<void> = Promise.resolve();
+  let signalTail: Promise<void> = Promise.resolve();
+  let barrier: Promise<void> = Promise.resolve();
   let queued = 0;
 
-  return (event: string, work: (actor: CallActor) => Promise<void>): void => {
+  return (event: string, work: (actor: CallActor) => Promise<void>, { lane = 'control', barrier: blocksSignals = true }: SequentialLane = {}): void => {
     if (queued >= MAX_QUEUED_EVENTS) {
       socket.emit('error', { ...errorPayload('call.rateLimited'), event });
       return;
@@ -158,9 +165,18 @@ export function createSequentialHandler(socket: AppSocket) {
         queued -= 1;
       }
     };
-    tail = tail.then(() => new Promise<void>((resolve) => {
-      runSocketHandler(socket, event, () => run().finally(resolve));
-    }));
+    const execute = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        runSocketHandler(socket, event, () => run().finally(resolve));
+      });
+    if (lane === 'signal') {
+      signalTail = Promise.all([signalTail, barrier]).then(execute);
+      return;
+    }
+    controlTail = controlTail.then(execute);
+    if (blocksSignals) {
+      barrier = controlTail;
+    }
   };
 }
 
@@ -203,15 +219,21 @@ export function registerCallSocketHandlers(socket: AppSocket, deps: CallSocketDe
   });
 
   socket.on('call:signal', (payload) => {
-    handle('call:signal', (actor) => callService.signal(actor, signalPayloadSchema.parse(payload)));
+    handle('call:signal', (actor) => callService.signal(actor, signalPayloadSchema.parse(payload)), { lane: 'signal' });
   });
 
   socket.on('call:heartbeat', (payload) => {
-    handle('call:heartbeat', (actor) => {
-      const input = heartbeatPayloadSchema.parse(payload);
-      callService.noteDevice(actor, input.device);
-      return callService.heartbeat(actor, input.callId, input.relayed, input.media, input.groups);
-    });
+    const parsed = callIdPayloadSchema.safeParse(payload);
+    const bound = parsed.success && callService.isBoundTo(parsed.data.callId, socket.id);
+    handle(
+      'call:heartbeat',
+      (actor) => {
+        const input = heartbeatPayloadSchema.parse(payload);
+        callService.noteDevice(actor, input.device);
+        return callService.heartbeat(actor, input.callId, input.relayed, input.media, input.groups);
+      },
+      { barrier: !bound },
+    );
   });
 
   socket.on('call:sync', (payload) => {
@@ -235,9 +257,13 @@ export function registerCallSocketHandlers(socket: AppSocket, deps: CallSocketDe
   });
 
   socket.on('call:ice-servers', (payload) => {
-    handle('call:ice-servers', async (actor) => {
-      const result = await callService.iceServers(actor, iceServersPayloadSchema.parse(payload));
-      socket.emit('call:ice-servers-result', result);
-    });
+    handle(
+      'call:ice-servers',
+      async (actor) => {
+        const result = await callService.iceServers(actor, iceServersPayloadSchema.parse(payload));
+        socket.emit('call:ice-servers-result', result);
+      },
+      { barrier: false },
+    );
   });
 }

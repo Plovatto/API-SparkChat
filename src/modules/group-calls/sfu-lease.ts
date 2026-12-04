@@ -125,7 +125,7 @@ export class SfuLeases {
       return false;
     }
     const ttlMs = next.coveredUntil - current + ANALYTICS_LAG_MS;
-    return (await this.quota.commit(userId, commitmentBytes(previous, next, current), ttlMs, 'sfu')) !== null;
+    return (await this.quota.commit(userId, commitmentBytes(previous, next, current), ttlMs, 'sfu', { renewal: purpose === 'renew' })) !== null;
   }
 
   recordTail(userId: string, coverage: LeaseCoverage): Promise<void> {
