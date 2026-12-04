@@ -1,4 +1,4 @@
-import type { SessionDescription, SfuTrackKind } from '@/modules/group-calls/group-call.types.js';
+import { isAudioKind, type SessionDescription, type SfuTrackKind } from '@/modules/group-calls/group-call.types.js';
 
 export const SSRC_AUDIO_LEVEL = 'urn:ietf:params:rtp-hdrext:ssrc-audio-level';
 export const ABS_SEND_TIME = 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time';
@@ -19,7 +19,7 @@ const DEFAULT_CODECS: Record<'audio' | 'video', string[]> = { audio: ['opus/4800
 const FIRST_PAYLOAD_TYPE = 96;
 
 function sectionLines(options: SectionOptions): string[] {
-  const media = options.media ?? (options.kind === 'audio' ? 'audio' : 'video');
+  const media = options.media ?? (isAudioKind(options.kind) ? 'audio' : 'video');
   const codecs = options.codecs ?? DEFAULT_CODECS[media === 'audio' ? 'audio' : 'video'];
   const payloadTypes = codecs.map((_codec, index) => FIRST_PAYLOAD_TYPE + index);
   const rids = options.rids === undefined ? (options.kind === 'camera' ? ['h', 'l'] : null) : options.rids;
@@ -259,7 +259,7 @@ export function firefoxEightPersonOffer(): SessionDescription {
   return { type: 'offer', sdp: `${[...header, ...sections.flat()].join('\r\n')}\r\n` };
 }
 
-export function publishOf(kinds: SfuTrackKind[]): { sessionDescription: SessionDescription; tracks: { mid: string; kind: SfuTrackKind }[] } {
-  const tracks = kinds.map((kind, index) => ({ mid: String(index), kind }));
+export function publishOf(kinds: SfuTrackKind[], firstMid = 0): { sessionDescription: SessionDescription; tracks: { mid: string; kind: SfuTrackKind }[] } {
+  const tracks = kinds.map((kind, index) => ({ mid: String(firstMid + index), kind }));
   return { sessionDescription: offerOf(tracks), tracks };
 }

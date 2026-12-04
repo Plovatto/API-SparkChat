@@ -8,6 +8,7 @@ import type { Database } from '../../database/turso-client.js';
 import { isUniqueViolation } from '../../database/unique-violation.js';
 import { relayWindowSeconds } from '../calls/index.js';
 import {
+  isAudioKind,
   MAX_GROUP_CALL_PARTICIPANTS,
   type CountedPull,
   type GroupCallEndReason,
@@ -566,7 +567,7 @@ export class GroupCallRepository implements SfuUsageSource {
       .groupBy(groupCallTracks.kind);
     return rows.reduce<LeaseCoverage>(
       (coverage, row) =>
-        row.kind === 'audio' ? { ...coverage, audio: coverage.audio + Number(row.count) } : { ...coverage, video: coverage.video + Number(row.count) },
+        isAudioKind(row.kind) ? { ...coverage, audio: coverage.audio + Number(row.count) } : { ...coverage, video: coverage.video + Number(row.count) },
       { audio: 0, video: 0 },
     );
   }

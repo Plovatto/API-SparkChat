@@ -6,7 +6,7 @@ export const SFU_LEASE_MS = 300_000;
 export const SFU_RENEW_BEFORE_EXPIRY_MS = 60_000;
 export const SFU_CLOSE_GRACE_MS = 120_000;
 export const SFU_CLOSE_BLOCK_MS = 15 * 60_000;
-export const AUDIO_PULL_PEAK_BYTES_PER_SECOND = 64_000;
+export const AUDIO_PULL_PEAK_BYTES_PER_SECOND = 80_000;
 export const VIDEO_PULL_PEAK_BYTES_PER_SECOND = RELAY_PEAK_BYTES_PER_SECOND;
 
 export interface LeaseCoverage {
@@ -55,7 +55,8 @@ export function videoAllowed(level: QuotaLevel): boolean {
 
 export function coverageFor(activeParticipants: number, level: QuotaLevel): LeaseCoverage {
   const others = Math.max(0, activeParticipants - 1);
-  return { audio: others, video: videoAllowed(level) ? others + 1 : 0 };
+  const screenAudio = others > 0 && videoAllowed(level) ? 1 : 0;
+  return { audio: others + screenAudio, video: videoAllowed(level) ? others + 1 : 0 };
 }
 
 export function leaseBytes(coverage: LeaseCoverage, durationMs: number): number {

@@ -35,6 +35,7 @@ import {
   stateWith,
   type Harness,
 } from './support/group-call-scenario.js';
+import { publishOf } from './support/sdp-fixture.js';
 import { settle, waitForEvent } from './support/socket-harness.js';
 
 afterEach(closeScenario);
@@ -253,12 +254,14 @@ describe('group call pulls beyond the lease', () => {
   it('closes pulls beyond a shrunk renewal, pulls of a departing publisher first', async () => {
     const s = await setup();
     const { alice } = await withPublishers(s);
+    await s.media.publish(s.actor('carol'), publishOf(['screen', 'screenAudio'], 2));
     await s.media.pull(s.actor('alice'), {
       tracks: [
         { userId: 'carol', kind: 'audio' },
         { userId: 'carol', kind: 'camera' },
         { userId: 'bob', kind: 'audio' },
         { userId: 'bob', kind: 'camera' },
+        { userId: 'carol', kind: 'screenAudio' },
       ],
     });
     const carol = await s.participantOf('carol');
@@ -270,8 +273,8 @@ describe('group call pulls beyond the lease', () => {
     await sweep(s);
 
     expect(leaseOf(await s.participantOf('alice'))?.window.coverage).toEqual(coverageFor(2, 'normal'));
-    expect(s.sfu.forceClosed(alice)).toEqual(['100']);
-    expect((await s.repository.openTracks(alice)).map((track) => track.mid)).toEqual(['101', '102', '103']);
+    expect(s.sfu.forceClosed(alice)).toEqual(['104']);
+    expect((await s.repository.openTracks(alice)).map((track) => track.mid)).toEqual(['100', '101', '102', '103']);
   });
 
   it('closes pulls beyond a lease that shrank even after a late renegotiate, newest first', async () => {

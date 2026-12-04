@@ -142,6 +142,7 @@ export class GroupCallService {
     this.enabled = options.enabled;
     this.push = options.push ?? null;
     media?.onSourcesChanged((callId) => this.announceSources(callId));
+    media?.useScreenClaims((callId, userId) => this.screenClaimedByOther(callId, userId));
   }
 
   async available(target: GroupCallTarget = 'direct'): Promise<boolean> {
@@ -350,8 +351,17 @@ export class GroupCallService {
       if (input.relayed !== undefined) {
         await this.followRelayRoute(participant, input.relayed, new Date(nowMs).toISOString());
       }
-      if (input.media && this.rememberMedia(participant.id, input.media)) {
+      const media = input.media;
+      if (!media) {
+        return;
+      }
+      const { busy, changed } =
+        media.screen === true ? await this.screenExclusive(call.id, () => this.claimScreen(call.id, participant, media)) : { busy: false, changed: this.rememberMedia(participant.id, media) };
+      if (changed) {
         await this.broadcastState(call.id);
+      }
+      if (busy) {
+        throw AppError.of('groupCall.screenBusy');
       }
     });
   }
@@ -1366,6 +1376,31 @@ export class GroupCallService {
     const screen = media.screen === true;
     this.mediaStates.set(participantId, { muted: media.muted, camera: media.camera, ...(screen ? { screen } : {}) });
     return !previous || previous.muted !== media.muted || previous.camera !== media.camera || (previous.screen === true) !== screen;
+  }
+
+  private screenExclusive<T>(callId: string, task: () => Promise<T>): Promise<T> {
+    return this.media ? this.media.screenExclusive(callId, task) : task();
+  }
+
+  private async claimScreen(callId: string, participant: GroupParticipantRecord, media: GroupCallMediaState): Promise<{ busy: boolean; changed: boolean }> {
+    const busy = await this.screenTakenByOther(callId, participant);
+    return { busy, changed: this.rememberMedia(participant.id, busy ? { ...media, screen: false } : media) };
+  }
+
+  private async screenTakenByOther(callId: string, participant: GroupParticipantRecord): Promise<boolean> {
+    const owner = await this.repository.openScreenOwner(callId);
+    if (owner !== null) {
+      return owner !== participant.userId;
+    }
+    if (this.mediaStates.get(participant.id)?.screen === true) {
+      return false;
+    }
+    return this.screenClaimedByOther(callId, participant.userId);
+  }
+
+  private async screenClaimedByOther(callId: string, userId: string): Promise<boolean> {
+    const participants = await this.repository.activeParticipants(callId);
+    return participants.some((participant) => participant.userId !== userId && this.mediaStates.get(participant.id)?.screen === true);
   }
 
   private bind(participantId: string, socketId: string, nowMs: number): void {

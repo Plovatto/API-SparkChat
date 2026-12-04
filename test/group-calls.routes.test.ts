@@ -239,6 +239,20 @@ describe('group call sfu routes', () => {
     expect(media.publish.mock.calls[0]?.[1].sessionDescription.sdp).toBe(chromeEightPersonOffer().sdp);
   });
 
+  it('accepts screen audio in publish and pull, with at most 4 published tracks', async () => {
+    const { post, media } = await setupWithStub();
+    const kinds = ['audio', 'camera', 'screen', 'screenAudio'] as const;
+    const published = await post('publish', { device: DEVICE, ...publishOf([...kinds]) });
+    expect(published.status).toBe(200);
+    expect(media.publish.mock.calls[0]?.[1].tracks.map((track) => track.kind)).toEqual(kinds);
+    const pulled = await post('pull', { device: DEVICE, tracks: [{ userId: 'u2', kind: 'screenAudio' }] });
+    expect(pulled.status).toBe(200);
+    expect(media.pull.mock.calls[0]?.[1]).toEqual({ tracks: [{ userId: 'u2', kind: 'screenAudio' }] });
+    const tooMany = await post('publish', { device: DEVICE, ...publishOf([...kinds, 'audio']) });
+    expect(tooMany.status).toBe(400);
+    expect(media.publish).toHaveBeenCalledTimes(1);
+  });
+
   it('lists every sfu route in the OpenAPI document under Group calls', async () => {
     const { app } = await buildTestApp();
     const response = await request(app).get('/docs/openapi.json');

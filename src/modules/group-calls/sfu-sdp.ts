@@ -18,7 +18,7 @@ const SSRC_AUDIO_LEVEL = 'urn:ietf:params:rtp-hdrext:ssrc-audio-level';
 const DIRECTIONS = new Set(['sendonly', 'sendrecv', 'recvonly', 'inactive']);
 const SENDING_DIRECTIONS = new Set(['sendonly', 'sendrecv']);
 const DEFAULT_DIRECTION = 'sendrecv';
-const MEDIA_BY_KIND: Record<SfuTrackKind, SdpMedia> = { audio: 'audio', camera: 'video', screen: 'video' };
+const MEDIA_BY_KIND: Record<SfuTrackKind, SdpMedia> = { audio: 'audio', camera: 'video', screen: 'video', screenAudio: 'audio' };
 const PREFERRED_CODECS: Record<SdpMedia, Set<string>> = { audio: new Set(['opus/48000', 'opus/48000/2']), video: new Set(['vp8/90000']) };
 const CAMERA_RID_SET = new Set(Object.values(CAMERA_RIDS));
 
