@@ -1,99 +1,99 @@
-# Transparência de chaves
+# Key transparency
 
-Registro verificável e somente de acréscimo (árvore de Merkle no estilo RFC 6962/9162) das chaves de identidade e de assinatura de cada conta. Os clientes só aceitam a chave de um contato se ela estiver provadamente no registro, e cada pessoa audita o que o servidor registrou em nome dela. **Desligado por padrão**: sem `KEY_TRANSPARENCY_ENABLED` nada muda no servidor nem no app.
+A verifiable, append-only log (an RFC 6962/9162 style Merkle tree) of each account's identity and signing keys. Clients only accept a contact's key if it is provably in the log, and each person audits what the server has recorded in their name. **Off by default**: without `KEY_TRANSPARENCY_ENABLED` nothing changes on the server or in the app.
 
-## O que é registrado
+## What is logged
 
-Uma folha por versão das chaves de uma conta: `0x00 || formato || id da folha || versão || chave de identidade || chave de assinatura`, onde o id da folha é `SHA-256("sparkchat:kt:leaf-id:v1:" + id do usuário)`. Nós internos usam `0x01 || esquerda || direita`. O registro nunca contém nicknames, nem listas de usuários. A chave de identidade só é aceita na publicação se tiver 43 caracteres base64url (32 bytes); entradas antigas fora desse formato são ignoradas pelo log, com um aviso, em vez de travar a inicialização.
+One leaf per version of an account's keys: `0x00 || format || leaf id || version || identity key || signing key`, where the leaf id is `SHA-256("sparkchat:kt:leaf-id:v1:" + user id)`. Internal nodes use `0x01 || left || right`. The log never contains nicknames or user lists. The identity key is only accepted on publication if it is 43 base64url characters (32 bytes); old entries outside this format are skipped by the log, with a warning, instead of blocking startup.
 
-O id da folha é um hash do id do usuário (um UUID aleatório) e não um HMAC com segredo do servidor de propósito: o cliente precisa recalcular esse id sozinho para saber que a folha é mesmo da conta que ele consulta. Com um HMAC feito pelo servidor, um servidor malicioso poderia apontar uma folha qualquer como sendo "a sua", e a auditoria da própria conta deixaria de funcionar. Como os UUIDs são aleatórios e só quem os conhece consegue calcular o id, o registro não vira um diretório.
+The leaf id is deliberately a hash of the user id (a random UUID) and not an HMAC with a server secret: the client has to recompute this id on its own to know that the leaf really belongs to the account it is querying. With a server-side HMAC, a malicious server could point to any leaf as "yours", and auditing your own account would stop working. Since the UUIDs are random and only those who know them can compute the id, the log does not become a directory.
 
-## Privacidade
+## Privacy
 
-- Não existe nenhuma rota HTTP do registro. Tudo é evento de socket e exige sessão autenticada.
-- Não há listagem nem enumeração. Uma prova de inclusão só é devolvida para quem já sabe o id do usuário e as chaves exatas, para qualquer usuário autenticado, o mesmo conjunto de pessoas que já consegue buscar as chaves públicas por `e2e:get-public-keys`. Restringir a prova a quem divide sala hoje não esconderia nada e quebraria ex-membros e membros banidos, cujas chaves antigas ainda precisam ser verificadas; por isso não há restrição.
-- `kt:audit` devolve apenas as entradas da própria conta de quem pede.
-- `kt:gossip` só é repassado entre contatos que dividem uma sala.
-- Todos os eventos têm limite de taxa por usuário e por socket, lotes de no máximo 50 itens e tamanhos máximos para todo campo.
+- The log has no HTTP route at all. Everything is a socket event and requires an authenticated session.
+- There is no listing or enumeration. An inclusion proof is only returned to someone who already knows the user id and the exact keys, for any authenticated user, the same set of people who can already fetch public keys through `e2e:get-public-keys`. Restricting the proof to people who share a room would hide nothing today and would break former and banned members, whose old keys still need to be verified; so there is no restriction.
+- `kt:audit` only returns the entries of the requester's own account.
+- `kt:gossip` is only relayed between contacts who share a room.
+- All events are rate limited per user and per socket, with batches of at most 50 items and maximum sizes for every field.
 
-## Eventos de socket (todos autenticados)
+## Socket events (all authenticated)
 
-| Evento | Resposta | Uso |
+| Event | Response | Use |
 | --- | --- | --- |
-| `kt:get-head` | `kt:head` | cabeça assinada: tamanho, raiz, instante, assinatura Ed25519. Só o tamanho atual é assinado, nunca tamanhos antigos com horário novo |
-| `kt:get-proofs` | `kt:proofs` | prova de inclusão de (usuário, chaves) contra a cabeça atual, para si e para quem divide uma sala |
-| `kt:get-consistency` | `kt:consistency` | prova de consistência entre dois tamanhos (`proof: null` se o servidor não conhece o tamanho pedido) |
-| `kt:audit` | `kt:audit` | todas as entradas do próprio usuário, com provas |
-| `kt:gossip` | `kt:gossip` ao contato | repasse de uma cabeça entre contatos, cifrada de ponta a ponta |
+| `kt:get-head` | `kt:head` | signed head: size, root, timestamp, Ed25519 signature. Only the current size is signed, never old sizes with a new time |
+| `kt:get-proofs` | `kt:proofs` | inclusion proof of (user, keys) against the current head, for yourself and for people who share a room |
+| `kt:get-consistency` | `kt:consistency` | consistency proof between two sizes (`proof: null` if the server does not know the requested size) |
+| `kt:audit` | `kt:audit` | all of the user's own entries, with proofs |
+| `kt:gossip` | `kt:gossip` to the contact | relay of a head between contacts, end-to-end encrypted |
 
-Quando a funcionalidade está ligada, o servidor envia `kt:config` (`{ enabled, logPublicKey }`) logo após a autenticação. Com ela desligada, nenhum desses eventos é registrado e nenhum `kt:config` é enviado.
+When the feature is on, the server sends `kt:config` (`{ enabled, logPublicKey }`) right after authentication. When it is off, none of these events is registered and no `kt:config` is sent.
 
-## Roteiro para ligar em produção
+## Enabling it in production
 
-A ordem importa: **API primeiro, depois o app**.
+The order matters: **API first, then the app**.
 
-1. Defina `NODE_ENV=production` explicitamente (sem `NODE_ENV` a API se comporta como produção para o registro e exige a chave) e gere a chave de assinatura do registro (uma vez):
+1. Set `NODE_ENV=production` explicitly (without `NODE_ENV` the API behaves as production for the log and requires the key) and generate the log signing key (once):
    ```bash
    npm run kt:keygen
    ```
-   O comando imprime `KT_LOG_SIGNING_KEY=...` e a chave pública correspondente. Guarde a linha `KT_LOG_SIGNING_KEY` em um cofre de segredos (gerenciador de senhas) além do ambiente de hospedagem: **perder essa chave obriga todo mundo a confiar em uma chave nova** (o app oferece o botão "Confiar no novo registro", mas é um evento de segurança). A chave nunca é escrita em logs. Ela precisa ter exatamente 32 bytes em base64url; qualquer outro valor derruba a API na inicialização com a mensagem `KT_LOG_SIGNING_KEY must be 32 random bytes encoded as base64url`. Fora de `NODE_ENV=development` e `test` a variável é obrigatória, e uma chave de desenvolvimento nunca é gerada nem gravada no banco; em desenvolvimento ela é gerada uma vez e guardada na tabela `transparency_meta`.
-2. Faça backup do banco como de costume. O registro vive nas tabelas `transparency_leaves`, `transparency_nodes` e `transparency_meta` do mesmo banco, então já entra no backup. **Restaurar um backup antigo faz o registro voltar no tempo**, e os clientes vão mostrar o alerta "O servidor está mostrando registros diferentes". Restaure só em emergência e avise as pessoas.
-3. Na hospedagem da API, defina `KEY_TRANSPARENCY_ENABLED=true` e `KT_LOG_SIGNING_KEY=<valor do passo 1>`, e faça o deploy. A migração `0029_key_transparency` cria as três tabelas (só cria, não altera nada existente). Se por algum motivo as tabelas não existirem quando a flag está ligada, a API registra o erro e sobe com a transparência desligada em vez de falhar. O drizzle ignora migrações cujo `when` seja anterior ao da última aplicada: se outra migração com índice 0029 for mesclada antes desta, regere esta com índice e `when` posteriores. Na inicialização a API acrescenta ao registro as chaves de todas as contas existentes (idempotente, em lotes) e ainda corrige sozinha qualquer entrada ausente quando alguém a consulta. O registro em si não bloqueia nada: se ele falhar, a API continua funcionando como antes.
-4. Confirme nos logs a linha `Key transparency: enabled`.
-5. Publique o app. Ele não precisa de nenhuma variável: o servidor anuncia a chave pública do registro e o app a fixa no primeiro uso. Para fixar a chave no próprio build (mais forte, impede o servidor de trocá-la), defina `VITE_KT_LOG_PUBLIC_KEY` com a chave pública impressa no passo 1.
-6. Opcional, recomendado: configure a testemunha (abaixo).
+   The command prints `KT_LOG_SIGNING_KEY=...` and the matching public key. Store the `KT_LOG_SIGNING_KEY` line in a secrets vault (password manager) in addition to the hosting environment: **losing this key forces everyone to trust a new one** (the app offers the "Confiar no novo registro" button, but it is a security event). The key is never written to logs. It must be exactly 32 bytes in base64url; any other value brings the API down at startup with the message `KT_LOG_SIGNING_KEY must be 32 random bytes encoded as base64url`. Outside `NODE_ENV=development` and `test` the variable is required, and a development key is never generated or written to the database; in development it is generated once and stored in the `transparency_meta` table.
+2. Back up the database as usual. The log lives in the `transparency_leaves`, `transparency_nodes` and `transparency_meta` tables of the same database, so it is already part of the backup. **Restoring an old backup makes the log go back in time**, and clients will show the alert "O servidor está mostrando registros diferentes". Restore only in an emergency and let people know.
+3. On the API host, set `KEY_TRANSPARENCY_ENABLED=true` and `KT_LOG_SIGNING_KEY=<value from step 1>`, and deploy. The `0029_key_transparency` migration creates the three tables (it only creates, changing nothing that exists). If for any reason the tables do not exist while the flag is on, the API logs the error and starts with transparency disabled instead of failing. Drizzle ignores migrations whose `when` is earlier than that of the last applied one: if another migration with index 0029 is merged before this one, regenerate this one with a later index and `when`. At startup the API appends the keys of all existing accounts to the log (idempotent, in batches) and also fixes any missing entry on its own when someone queries it. The log itself blocks nothing: if it fails, the API keeps working as before.
+4. Confirm that the logs show the line `Key transparency: enabled`.
+5. Deploy the app. It needs no variable: the server announces the log public key and the app pins it on first use. To pin the key in the build itself (stronger, it prevents the server from replacing it), set `VITE_KT_LOG_PUBLIC_KEY` to the public key printed in step 1.
+6. Optional, recommended: set up the witness (below).
 
-Para desligar de volta, basta remover `KEY_TRANSPARENCY_ENABLED`. Os clientes voltam ao comportamento anterior; o registro fica guardado nas tabelas.
+To turn it off again, just remove `KEY_TRANSPARENCY_ENABLED`. Clients go back to the previous behavior; the log stays stored in the tables.
 
-## Testemunha opcional
+## Optional witness
 
-A testemunha publica apenas a cabeça assinada (`{"v":1,"size":N,"root":"...","issuedAt":...,"signature":"..."}`: tamanho, hash da raiz, instante e assinatura; nada mais) em um lugar que você controla separadamente da API. O app compara essa cabeça com a que ele verificou: mesmo tamanho exige a mesma raiz; uma testemunha mais atrás ou mais à frente exige uma prova de consistência. Se não houver testemunha configurada, tudo continua funcionando com o gossip entre contatos e a auditoria da própria conta.
+The witness publishes only the signed head (`{"v":1,"size":N,"root":"...","issuedAt":...,"signature":"..."}`: size, root hash, timestamp and signature; nothing else) to a place you control separately from the API. The app compares this head with the one it verified: the same size requires the same root; a witness further behind or ahead requires a consistency proof. If no witness is configured, everything keeps working with gossip between contacts and the audit of your own account.
 
-### Alvo A: repositório do GitHub (recomendado)
+### Target A: GitHub repository (recommended)
 
-1. Crie um repositório seu, por exemplo `sparkchat-witness`, com GitHub Pages ligado (Settings, Pages, branch `main`, pasta raiz). Os dados expostos são só hashes e uma assinatura.
-2. Crie um token de acesso de granularidade fina (Settings, Developer settings, Fine-grained tokens) restrito **a esse repositório**, com permissão "Contents: Read and write" e validade de, no máximo, 1 ano. Anote a data de renovação.
-3. Na API defina:
+1. Create a repository of your own, for example `sparkchat-witness`, with GitHub Pages enabled (Settings, Pages, branch `main`, root folder). The exposed data is only hashes and a signature.
+2. Create a fine-grained access token (Settings, Developer settings, Fine-grained tokens) restricted **to that repository**, with the "Contents: Read and write" permission and an expiration of at most 1 year. Note the renewal date.
+3. On the API, set:
    ```env
-   KT_WITNESS_GITHUB_REPOSITORY=seu-usuario/sparkchat-witness
+   KT_WITNESS_GITHUB_REPOSITORY=your-username/sparkchat-witness
    KT_WITNESS_GITHUB_PATH=head.json
    KT_WITNESS_GITHUB_BRANCH=main
    KT_WITNESS_GITHUB_TOKEN=<token>
    KT_WITNESS_INTERVAL_SECONDS=300
    ```
-   A API publica a cabeça quando o tamanho do registro muda (no máximo uma vez por intervalo). O token nunca é registrado em logs. Como cada publicação vira um commit, o histórico do repositório funciona como um segundo registro somente de acréscimo.
-4. No build do app defina `VITE_KT_WITNESS_URL=https://seu-usuario.github.io/sparkchat-witness/head.json`. A Content-Security-Policy só libera conexão para essa origem quando a variável existe.
-5. Para que o operador da API não controle sozinho a testemunha, mantenha a conta do GitHub com autenticação em dois fatores e não compartilhe o token de escrita com mais ninguém além da API.
+   The API publishes the head when the log size changes (at most once per interval). The token is never logged. Since each publication becomes a commit, the repository history works as a second append-only log.
+4. In the app build, set `VITE_KT_WITNESS_URL=https://your-username.github.io/sparkchat-witness/head.json`. The Content-Security-Policy only allows connections to that origin when the variable exists.
+5. So that the API operator does not control the witness alone, keep the GitHub account protected with two-factor authentication and do not share the write token with anyone other than the API.
 
-### Alvo B: webhook
+### Target B: webhook
 
-Defina `KT_WITNESS_WEBHOOK_URL` (https obrigatório, sem redirecionamento) e, opcionalmente, `KT_WITNESS_WEBHOOK_TOKEN` (enviado como `Authorization: Bearer`). A API faz `POST` com o mesmo JSON. É problema seu servir esse JSON em uma URL pública com CORS aberto (`Access-Control-Allow-Origin: *`) para o app poder lê-lo via `VITE_KT_WITNESS_URL`.
+Set `KT_WITNESS_WEBHOOK_URL` (https required, no redirects) and, optionally, `KT_WITNESS_WEBHOOK_TOKEN` (sent as `Authorization: Bearer`). The API sends a `POST` with the same JSON. It is up to you to serve that JSON at a public URL with open CORS (`Access-Control-Allow-Origin: *`) so the app can read it through `VITE_KT_WITNESS_URL`.
 
-## O que isto protege e o que não protege
+## What this protects against and what it does not
 
-Protege contra um servidor (ou alguém com acesso ao banco) que entrega a um contato uma chave diferente da publicada pela conta sem deixar rastro: toda chave aceita está em um registro assinado, a própria conta é alertada de entradas que não são dela, e visões diferentes do registro são detectadas por consistência, gossip e testemunha.
+It protects against a server (or someone with database access) that hands a contact a key different from the one the account published without leaving a trace: every accepted key is in a signed log, the account itself is alerted to entries that are not its own, and diverging views of the log are detected through consistency, gossip and the witness.
 
-Não protege contra: um servidor que mente de forma consistente para uma pessoa isolada que nunca troca cabeças com ninguém nem usa a testemunha; comprometimento da chave de assinatura do registro somado ao do servidor; metadados (posição e versão de cada entrada revelam a ordem relativa dos registros).
+It does not protect against: a server that lies consistently to an isolated person who never exchanges heads with anyone or uses the witness; compromise of the log signing key combined with that of the server; metadata (the position and version of each entry reveal the relative order of the records).
 
-### Completude da auditoria da própria conta
+### Completeness of the own-account audit
 
-A omissão de qualquer entrada não é provada. O log é uma árvore de Merkle simples, ordenada por tempo, e não um mapa ordenado por conta: uma prova de inclusão mostra que uma folha existe, nunca que ela é a última nem que não há outras da mesma conta. Um servidor pode, portanto, esconder uma entrada (a mais recente ou qualquer outra) de quem audita a própria conta, e a única garantia de completude seria uma estrutura de mapa ordenado, que esta versão não tem.
+The omission of an entry is not proven. The log is a plain Merkle tree ordered by time, not a map ordered by account: an inclusion proof shows that a leaf exists, never that it is the latest or that there are no others for the same account. A server can therefore hide an entry (the most recent one or any other) from someone auditing their own account, and the only guarantee of completeness would be an ordered map structure, which this version does not have.
 
-Mitigações no cliente. Elas dificultam o ataque, mas **não provam completude** e um servidor que controla a visão de uma pessoa as contorna:
+Client-side mitigations. They make the attack harder, but **do not prove completeness**, and a server that controls a person's view can get around them:
 
-- Para cada contato o app guarda a maior versão aceita e o hash da folha. Uma versão menor do que a já aceita, ou a mesma versão com chaves diferentes, é recusada.
-- A própria auditoria guarda a maior versão e as chaves que viu e as envia dentro do gossip cifrado entre contatos. O destinatário alerta apenas quando a mesma versão aparece com chaves diferentes das que ele aceitou. A idade da auditoria e o relógio do remetente não entram na comparação.
-- O envelope é aberto com a chave que o destinatário tem fixada para o remetente. Se essa chave é a falsa (o ataque em questão), o gossip verdadeiro do remetente não abre, e um servidor que tenha a chave falsa pode forjar um gossip "do remetente" com qualquer conteúdo. Por isso a troca é só um indício. Quando mensagens de um contato cuja chave foi aceita falham várias vezes em abrir (3 em uma hora, no máximo uma por 30 s), o app mostra um alerta limitado por contato, dizendo que a chave que se tem dele pode não ser a real.
-- A testemunha e o gossip de cabeças detectam visões diferentes do log inteiro.
+- For each contact the app stores the highest accepted version and the leaf hash. A version lower than the one already accepted, or the same version with different keys, is rejected.
+- The own-account audit stores the highest version and the keys it saw and sends them inside the encrypted gossip between contacts. The recipient raises an alert only when the same version shows up with keys different from the ones they accepted. The age of the audit and the sender's clock are not part of the comparison.
+- The envelope is opened with the key the recipient has pinned for the sender. If that key is the fake one (the attack in question), the sender's real gossip does not open, and a server holding the fake key can forge a gossip "from the sender" with any content. That is why the exchange is only a hint. When messages from a contact whose key was accepted repeatedly fail to open (3 in an hour, at most one every 30 s), the app shows a rate-limited alert per contact, saying that the key held for them may not be the real one.
+- The witness and head gossip detect diverging views of the whole log.
 
-Trabalho futuro para uma prova real de completude: um mapa verificável (árvore de Merkle esparsa indexada pelo hash do id do usuário) cujo compromisso vai dentro da cabeça assinada, de modo que a última versão de cada conta e a ausência de outras fiquem provadas. Isso não está implementado.
+Future work for a real proof of completeness: a verifiable map (a sparse Merkle tree indexed by the hash of the user id) whose commitment goes inside the signed head, so that the latest version of each account and the absence of others are proven. This is not implemented.
 
-### Falhas do servidor contra o cliente
+### Server failures against the client
 
-Erros e silêncio do servidor nos eventos `kt:*` não são tratados como "log indisponível". Com o app conectado, uma chave que não pôde ser verificada fica pendente (não utilizável) e a verificação é tentada de novo; só um socket realmente desconectado, em uma conta que nunca usou o registro, deixa a chave passar sem prova. A verificação inteira tem um teto de 15 s: passado esse prazo as chaves ainda não provadas são recusadas e aparece um alerta. Quando um evento falha 4 vezes seguidas com o socket conectado, o app alerta, mesmo que todos os outros eventos também falhem.
+Server errors and silence on `kt:*` events are not treated as "log unavailable". While the app is connected, a key that could not be verified stays pending (not usable) and verification is retried; only a socket that is actually disconnected, on an account that has never used the log, lets the key through without proof. The whole verification has a 15 s ceiling: after that, keys not yet proven are rejected and an alert appears. When an event fails 4 times in a row with the socket connected, the app raises an alert, even if all the other events fail too.
 
-A configuração anunciada pelo servidor vale por sessão: ela é descartada na desconexão e a cada nova autenticação, então um servidor que volta sem a funcionalidade (ou sem as tabelas) gera o alerta de rebaixamento depois do prazo de 5 s, em contas que já usaram o registro ou cujo build fixa a chave. Com a chave fixada no build o app ainda recusa chaves novas ou alteradas de contatos.
+The configuration announced by the server is valid per session: it is discarded on disconnect and on each new authentication, so a server that comes back without the feature (or without the tables) triggers the downgrade alert after the 5 s deadline, on accounts that have already used the log or whose build pins the key. With the key pinned in the build, the app also rejects new or changed contact keys.
 
-Uma cabeça mais antiga que a guardada não gera alerta se for prefixo consistente da guardada, e nunca substitui uma cabeça maior; só uma cabeça menor sem consistência dispara o alerta de registros diferentes.
+A head older than the stored one raises no alert if it is a consistent prefix of the stored one, and never replaces a larger head; only a smaller head without consistency triggers the diverging logs alert.
 
-Também não impede o primeiro contato (confiança no primeiro uso) se o servidor já estava comprometido quando o app fixou a chave do registro, exceto com `VITE_KT_LOG_PUBLIC_KEY`.
+It also does not prevent the first contact problem (trust on first use) if the server was already compromised when the app pinned the log key, except with `VITE_KT_LOG_PUBLIC_KEY`.

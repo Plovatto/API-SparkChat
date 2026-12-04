@@ -300,7 +300,7 @@ As variáveis são lidas do `.env` e validadas com Zod na inicialização, entã
 <details>
 <summary>Transparência de chaves</summary>
 
-`KEY_TRANSPARENCY_ENABLED` liga um registro de Merkle somente de acréscimo com as chaves de identidade e de assinatura de cada conta, consultado por sessões autenticadas via socket (`kt:*`). Em produção exige `KT_LOG_SIGNING_KEY`, gerada com `npm run kt:keygen`. Com a variável desligada nada muda. As variáveis opcionais `KT_WITNESS_*` publicam só a cabeça assinada num repositório do GitHub ou num webhook. O roteiro de ativação, backup e testemunha está em [`docs/key-transparency.md`](docs/key-transparency.md).
+`KEY_TRANSPARENCY_ENABLED` liga um registro de Merkle somente de acréscimo com as chaves de identidade e de assinatura de cada conta, consultado por sessões autenticadas via socket (`kt:*`). Em produção exige `KT_LOG_SIGNING_KEY`, gerada com `npm run kt:keygen`. Com a variável desligada nada muda. As variáveis opcionais `KT_WITNESS_*` publicam só a cabeça assinada num repositório do GitHub ou num webhook. O roteiro de ativação, backup e testemunha está em [`docs/key-transparency.md`](docs/key-transparency.md) (em inglês).
 
 </details>
 
