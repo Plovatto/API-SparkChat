@@ -3,13 +3,13 @@ import { registerClientEvents } from '../../docs/socket-registry.js';
 import { errorPayload } from '../../lib/app-error.js';
 import type { ErrorCode } from '../../lib/error-catalog.js';
 import type { AppServer, AppSocket } from '../../sockets/events.js';
-import { idSchema } from '../../sockets/payloads.js';
+import { clientTempIdSchema, idSchema, readClientTempId } from '../../sockets/payloads.js';
 import { extractErrorPayload } from '../../sockets/socket-errors.js';
 import { runSocketHandler } from '../../sockets/socket-handler.js';
 import { socketLocale } from '../../sockets/socket-locale.js';
 import type { ScheduledMessagesService } from '../assistant/scheduled.service.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
-import { clientTempIdSchema, guardEncryptedSend, readClientTempId } from './message.dispatch.js';
+import { guardEncryptedSend } from './message.dispatch.js';
 import type { MessageRateLimiter } from './message.rate-limiter.js';
 
 export interface ScheduleSocketDeps {

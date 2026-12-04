@@ -232,16 +232,39 @@ describe('group call media pulls', () => {
     expect(s.sfu.lastRemoteTracks()[1]).not.toHaveProperty('preferredRid');
   });
 
-  it('refuses tracks not published, own tracks and duplicate pulls', async () => {
+  it('refuses tracks not published, own tracks and the same source twice in one request', async () => {
     const s = await setup();
     await withPublishers(s);
     await s.publish('alice', ['audio']);
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'screen' }] })).rejects.toMatchObject({ code: 'groupCall.notFound' });
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'alice', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.notAllowed' });
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.invalidState' });
+    expect(s.sfu.remoteRequests).toEqual([]);
+  });
+
+  it('closes the earlier pull of a source pulled again and adds it anew within the same coverage', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.lease('alice', { audio: 1, video: 1 });
     await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] });
-    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.invalidState' });
+    const again = await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] });
+    expect(again).toEqual({ sessionDescription: SFU_OFFER, requiresImmediateRenegotiation: true, tracks: [{ userId: 'bob', kind: 'audio', mid: '101' }] });
+    expect(s.sfu.forceClosed(alice)).toEqual(['100']);
+    expect((await s.tracksOf(alice)).filter((track) => track.closedAt === null).map((track) => track.mid)).toEqual(['101']);
+    expect(await s.repository.openPullCounts('p-alice')).toEqual({ audio: 1, video: 0 });
+  });
+
+  it('refuses a repeated pull without a new sfu pull while the earlier one does not close', async () => {
+    const s = await setup();
+    await withPublishers(s);
+    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] });
+    s.sfu.failingCloseMids.add('100');
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.sfuFailed' });
+    s.sfu.failNext('closeTracks');
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.sfuFailed' });
     expect(s.sfu.remoteRequests).toHaveLength(1);
+    expect(await s.repository.openPullCounts('p-alice')).toEqual({ audio: 1, video: 0 });
+    expect(await s.repository.hasOverdueCloses(s.clock.now)).toBe(true);
   });
 
   it('refuses tracks of a participant who left although their close is still pending', async () => {
@@ -613,5 +636,58 @@ describe('group call media review fixes', () => {
     expect(s.sfu.forceClosed(sessionId)).toEqual(['0']);
     expect((await s.tracksOf(sessionId)).map((track) => track.closedAt)).toEqual([s.clock.now]);
     expect((await s.sessionRow(sessionId))?.closedAt).toBe(s.clock.now);
+  });
+});
+
+describe('group call media sources', () => {
+  async function sourcesOf(s: Awaited<ReturnType<typeof setup>>): Promise<Record<string, string>> {
+    return Object.fromEntries((await s.repository.openSources(CALL)).map(({ userId, kind, trackName }) => [`${userId}:${kind}`, trackName]));
+  }
+
+  it('announces the call after a publish, an unpublish and a restart, but not after pulls', async () => {
+    const s = await setup();
+    const changed: string[] = [];
+    s.media.onSourcesChanged((callId) => changed.push(callId));
+    await s.publish('bob');
+    expect(changed).toEqual([CALL]);
+    await s.media.openSession(s.actor('alice'));
+    const pulled = await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] });
+    await s.media.close(s.actor('alice'), { mids: [pulled.tracks[0]!.mid!] });
+    expect(changed).toEqual([CALL]);
+    await s.media.close(s.actor('bob'), { mids: ['0'] });
+    expect(changed).toEqual([CALL, CALL]);
+    await s.media.openSession(s.actor('bob'), { restart: true });
+    expect(changed).toEqual([CALL, CALL, CALL]);
+  });
+
+  it('keeps a source id until its track closes and gives every publish and restart a new one', async () => {
+    const s = await setup();
+    await s.publish('bob');
+    const first = await sourcesOf(s);
+    expect(Object.keys(first).sort()).toEqual(['bob:audio', 'bob:camera']);
+    expect(await sourcesOf(s)).toEqual(first);
+    await s.media.close(s.actor('bob'), { mids: ['0'] });
+    expect(await sourcesOf(s)).toEqual({ 'bob:camera': first['bob:camera'] });
+    await s.media.publish(s.actor('bob'), { sessionDescription: offerOf([{ mid: '2', kind: 'audio' }]), tracks: [{ mid: '2', kind: 'audio' }] });
+    const republished = await sourcesOf(s);
+    expect(republished['bob:audio']).not.toBe(first['bob:audio']);
+    expect(republished['bob:camera']).toBe(first['bob:camera']);
+    await s.media.openSession(s.actor('bob'), { restart: true });
+    expect(await sourcesOf(s)).toEqual({});
+    await s.media.publish(s.actor('bob'), publishOf(['audio', 'camera']));
+    const restarted = await sourcesOf(s);
+    expect(restarted['bob:audio']).not.toBe(republished['bob:audio']);
+    expect(restarted['bob:camera']).not.toBe(republished['bob:camera']);
+  });
+
+  it('lists no source of a participant who left or of another call', async () => {
+    const s = await setup();
+    await s.publish('bob');
+    await s.publish('stranger');
+    s.sfu.failNext('closeTracks');
+    const bob = await s.participantOf('bob');
+    await s.repository.leave(bob.id, 'left', new Date(s.clock.now).toISOString());
+    await s.media.closeParticipant(bob, { tail: false });
+    expect(await sourcesOf(s)).toEqual({});
   });
 });

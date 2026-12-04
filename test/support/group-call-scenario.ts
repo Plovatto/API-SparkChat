@@ -10,6 +10,7 @@ export type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
 export interface ErrorEvent {
   code: string;
   event?: string;
+  clientTempId?: string;
   params?: Record<string, string | number>;
 }
 

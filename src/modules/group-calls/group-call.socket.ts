@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { registerClientEvents, registerServerEvents } from '../../docs/socket-registry.js';
 import type { AppSocket } from '../../sockets/events.js';
+import { clientTempIdSchema, readClientTempId } from '../../sockets/payloads.js';
 import {
   callIdSchema,
   createSequentialHandler,
@@ -54,6 +55,7 @@ const invitePayloadSchema = z.object({
   inviteeId: z.string().trim().min(1),
   envelope: envelopeSchema,
   device: deviceSchema,
+  clientTempId: clientTempIdSchema.optional().openapi({ description: 'Echoed in the error event when this invite fails; the client sends the invitee id' }),
 });
 
 const originSchema = z.enum(['room', 'private']);
@@ -61,6 +63,13 @@ const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
 const degradeSchema = z.enum(['none', 'video-low']);
 const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-restart', 'quota-exhausted', 'cancelled']);
 const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
+const sourceIdSchema = z.string().openapi({ description: 'Opaque id of a track this participant publishes on the SFU' });
+const sourcesSchema = z
+  .object({ audio: sourceIdSchema.optional(), camera: sourceIdSchema.optional(), screen: sourceIdSchema.optional() })
+  .openapi({
+    description:
+      'Tracks this participant publishes on the SFU right now, one opaque id per kind. An id stays the same across broadcasts and changes on every publish and every SFU session restart, so a new id means the track must be pulled again. Absent while nothing is published',
+  });
 
 registerClientEvents('group-calls', {
   'group-call:start': startPayloadSchema,
@@ -124,6 +133,7 @@ registerServerEvents(
               .extend({ screen: z.literal(true).optional().openapi({ description: 'Presente só enquanto este participante compartilha a tela' }) })
               .optional()
               .openapi({ description: 'Último estado de microfone, câmera e tela informado no heartbeat. Ausente enquanto ele não informou' }),
+            sources: sourcesSchema.optional(),
           }),
         ),
         resumable: z.literal(true).optional().openapi({ description: 'Presente quando este aparelho retomou a participação que já era dele' }),
@@ -206,7 +216,14 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   });
 
   socket.on('group-call:invite', (payload) => {
-    handle('group-call:invite', (actor) => groupCallService.invite(actor, invitePayloadSchema.parse(payload)));
+    handle(
+      'group-call:invite',
+      (actor) => {
+        const { callId, inviteeId, envelope, device } = invitePayloadSchema.parse(payload);
+        return groupCallService.invite(actor, { callId, inviteeId, envelope, device });
+      },
+      { clientTempId: readClientTempId(payload) },
+    );
   });
 
   socket.on('group-call:candidates', (payload) => {

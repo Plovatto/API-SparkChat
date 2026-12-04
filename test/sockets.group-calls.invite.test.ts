@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallInvites } from '@/database/schema.js';
+import { CallRateLimiter } from '@/modules/calls/index.js';
 import type { CallEndReason, CallState } from '@/modules/calls/call.types.js';
 import type { GroupCallIncomingPayload } from '@/modules/group-calls/group-call.events.js';
 import {
@@ -186,6 +187,20 @@ describe('upgrading a live 1:1 call', () => {
     expect((await errorOf(carol.client, 'group-call:join', { callId, device: carol.device })).code).toBe('groupCall.inviteRefused');
     expect(LIVE_STATES).toContain(await stateOfCall(h, oneToOneId));
     expect(await liveRows(h, callId)).toEqual([]);
+  });
+
+  it('echoes the clientTempId of an invite on every refusal', async () => {
+    const h = await setup();
+    const { alice, carol, oneToOneId } = await upgradeScene(h);
+    const dave = await member(h, 'Daveo');
+    const tagged = (invitee: Member) => ({ ...inviteOf(alice, oneToOneId, invitee), clientTempId: invitee.id });
+
+    const invalid = await errorOf(alice.client, 'group-call:invite', { ...tagged(carol), envelope: '' });
+    expect(invalid).toMatchObject({ code: 'validation.invalidPayload', clientTempId: carol.id });
+    expect(await errorOf(alice.client, 'group-call:invite', tagged(dave))).toMatchObject({ code: 'groupCall.inviteRefused', clientTempId: dave.id });
+    vi.spyOn(CallRateLimiter.prototype, 'canStart').mockReturnValue(false);
+    expect(await errorOf(alice.client, 'group-call:invite', tagged(carol))).toMatchObject({ code: 'call.rateLimited', clientTempId: carol.id });
+    expect(await errorOf(alice.client, 'group-call:invite', { ...inviteOf(alice, oneToOneId, carol), clientTempId: 'x'.repeat(201) })).not.toHaveProperty('clientTempId');
   });
 
   it('answers peerBusy for an invitee in another call', async () => {

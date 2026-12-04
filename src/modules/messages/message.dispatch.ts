@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import type { ErrorCode } from '../../lib/error-catalog.js';
 import type { Locale } from '../../lib/locale.js';
 import type { AppServer } from '../../sockets/events.js';
@@ -9,17 +8,6 @@ import type { MessageService } from './message.service.js';
 import type { MessageRecord } from './message.types.js';
 
 export const INITIAL_MESSAGES_LIMIT = 20;
-
-export const clientTempIdSchema = z.string().trim().min(1).max(200);
-
-export function readClientTempId(payload: unknown): string | undefined {
-  if (typeof payload !== 'object' || payload === null) {
-    return undefined;
-  }
-
-  const parsed = clientTempIdSchema.safeParse((payload as { clientTempId?: unknown }).clientTempId);
-  return parsed.success ? parsed.data : undefined;
-}
 
 export type OnMessageSentHook = (context: { io: AppServer; room: RoomRecord; message: MessageRecord; locale: Locale }) => void;
 

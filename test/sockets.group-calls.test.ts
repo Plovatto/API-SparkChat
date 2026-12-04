@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallParticipants } from '@/database/schema.js';
 import { listSocketEvents } from '@/docs/socket-registry.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
-import { GROUP_CALL_AVAILABILITY_CACHE_MS } from '@/modules/group-calls/group-call.types.js';
+import type { GroupCallStatePayload } from '@/modules/group-calls/group-call.events.js';
+import { GROUP_CALL_AVAILABILITY_CACHE_MS, type SfuActor } from '@/modules/group-calls/group-call.types.js';
 import { SFU_CLOSE_BLOCK_MS, SFU_CLOSE_GRACE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
 import {
@@ -24,12 +25,15 @@ import {
   oneToOne,
   privateRoom,
   setup,
+  sfuCall,
   start,
   stateOf,
   stateWith,
   tab,
+  type Harness,
   type Member,
 } from './support/group-call-scenario.js';
+import { publishOf } from './support/sdp-fixture.js';
 import { collectEvents, settle, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 afterEach(closeScenario);
@@ -419,6 +423,44 @@ describe('group call screen share flag', () => {
     const callId = await start(alice, roomId);
     const error = await errorOf(alice.client, 'group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: 'yes' } });
     expect(error.code).toBe('validation.invalidPayload');
+  });
+});
+
+describe('group call sfu sources', () => {
+  async function sfuActor(h: Harness, callId: string, user: Member): Promise<SfuActor> {
+    const [row] = (await liveRows(h, callId)).filter((participant) => participant.userId === user.id);
+    if (!row) {
+      throw new Error('participant not found');
+    }
+    return { userId: user.id, authSessionId: row.authSessionId, callId, device: row.deviceToken };
+  }
+
+  const sourcesOf = (state: GroupCallStatePayload, user: Member) => state.participants.find((participant) => participant.userId === user.id)?.sources;
+
+  it('broadcasts the published source ids after a publish, an unpublish and a restart', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const actor = await sfuActor(h, callId, alice);
+    const { sessionId } = await media(h).openSession(actor);
+
+    const published = stateWith(bob.client, (state) => sourcesOf(state, alice)?.camera !== undefined);
+    await media(h).publish(actor, publishOf(['audio', 'camera']));
+    const first = sourcesOf(await published, alice);
+    expect(Object.keys(first ?? {}).sort()).toEqual(['audio', 'camera']);
+    expect(first?.camera).not.toContain(sessionId);
+    const synced = await stateOf(bob);
+    expect(synced ? sourcesOf(synced, alice) : undefined).toEqual(first);
+
+    const unpublished = stateWith(bob.client, (state) => sourcesOf(state, alice)?.audio === undefined);
+    await media(h).close(actor, { mids: ['0'] });
+    expect(sourcesOf(await unpublished, alice)).toEqual({ camera: first?.camera });
+
+    const restarted = stateWith(bob.client, (state) => sourcesOf(state, alice) === undefined);
+    await media(h).openSession(actor, { restart: true });
+    await restarted;
+
+    const republished = stateWith(bob.client, (state) => sourcesOf(state, alice)?.camera !== undefined);
+    await media(h).publish(actor, publishOf(['camera']));
+    expect(sourcesOf(await republished, alice)?.camera).not.toBe(first?.camera);
   });
 });
 
