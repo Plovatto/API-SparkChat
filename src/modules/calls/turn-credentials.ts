@@ -6,6 +6,7 @@ import type { IceServer } from './call.types.js';
 
 const CLOUDFLARE_TURN_BASE_URL = 'https://rtc.live.cloudflare.com/v1/turn/keys';
 const REQUEST_TIMEOUT_MS = 5000;
+const CREDENTIAL_GONE_STATUS = 404;
 
 export const STUN_ONLY_SERVERS: IceServer[] = [{ urls: ['stun:stun.cloudflare.com:3478'] }];
 
@@ -87,6 +88,9 @@ export function createCloudflareTurnProvider({ keyId, apiToken, fetchImpl = fetc
         body: '{}',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
+      if (response.status === CREDENTIAL_GONE_STATUS) {
+        return;
+      }
       if (!response.ok) {
         logger.warn({ status: response.status }, 'TURN credential revocation failed');
         throw new Error(`TURN credential revocation failed with status ${response.status}`);
