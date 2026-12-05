@@ -1,3 +1,4 @@
+import { logger } from '../../config/logger.js';
 import { ANALYTICS_LAG_MS, exceedsUserLimits, RELAY_PEAK_BYTES_PER_SECOND, userLimitWindows, type CallBudget } from '../calls/index.js';
 import type { QuotaLevel, RealtimeQuota } from '../realtime-quota/index.js';
 import type { GroupDegrade, ParticipantLease } from './group-call.types.js';
@@ -6,7 +7,7 @@ export const SFU_LEASE_MS = 300_000;
 export const SFU_RENEW_BEFORE_EXPIRY_MS = 60_000;
 export const SFU_CLOSE_GRACE_MS = 120_000;
 export const SFU_CLOSE_BLOCK_MS = 15 * 60_000;
-export const AUDIO_PULL_PEAK_BYTES_PER_SECOND = 64_000;
+export const AUDIO_PULL_PEAK_BYTES_PER_SECOND = 80_000;
 export const VIDEO_PULL_PEAK_BYTES_PER_SECOND = RELAY_PEAK_BYTES_PER_SECOND;
 
 export interface LeaseCoverage {
@@ -55,7 +56,8 @@ export function videoAllowed(level: QuotaLevel): boolean {
 
 export function coverageFor(activeParticipants: number, level: QuotaLevel): LeaseCoverage {
   const others = Math.max(0, activeParticipants - 1);
-  return { audio: others, video: videoAllowed(level) ? others + 1 : 0 };
+  const screenAudio = others > 0 && videoAllowed(level) ? 1 : 0;
+  return { audio: others + screenAudio, video: videoAllowed(level) ? others + 1 : 0 };
 }
 
 export function leaseBytes(coverage: LeaseCoverage, durationMs: number): number {
@@ -105,6 +107,8 @@ function extendsPrevious(previous: LeaseWindow | null, next: LeaseWindow, purpos
   return purpose === 'top-up' ? next.coveredUntil === previous.coveredUntil : next.coveredUntil >= previous.coveredUntil;
 }
 
+type LeaseRefusal = 'not-an-extension' | 'user-limit' | 'budget-unhealthy' | 'budget-level' | 'overdue-closes' | 'quota';
+
 export class SfuLeases {
   constructor(
     private readonly quota: RealtimeQuota,
@@ -113,19 +117,31 @@ export class SfuLeases {
     private readonly now: () => number = Date.now,
   ) {}
 
-  async grant({ userId, previous, next, purpose }: LeaseRequest): Promise<boolean> {
+  async grant(request: LeaseRequest): Promise<boolean> {
+    const refusal = await this.refusalOf(request);
+    if (refusal !== null) {
+      logger.warn({ reason: refusal, purpose: request.purpose }, 'SFU lease refused');
+    }
+    return refusal === null;
+  }
+
+  private async refusalOf({ userId, previous, next, purpose }: LeaseRequest): Promise<LeaseRefusal | null> {
     if (!extendsPrevious(previous, next, purpose)) {
-      return false;
+      return 'not-an-extension';
     }
     const current = this.now();
     if (await this.userLimitReached(userId, current)) {
-      return false;
+      return 'user-limit';
     }
-    if ((purpose === 'open' || purpose === 'join') && !(await this.admits(purpose, current))) {
-      return false;
+    if (purpose === 'open' || purpose === 'join') {
+      const admission = await this.admission(purpose, current);
+      if (admission !== null) {
+        return admission;
+      }
     }
     const ttlMs = next.coveredUntil - current + ANALYTICS_LAG_MS;
-    return (await this.quota.commit(userId, commitmentBytes(previous, next, current), ttlMs, 'sfu', { renewal: purpose === 'renew' })) !== null;
+    const committed = await this.quota.commit(userId, commitmentBytes(previous, next, current), ttlMs, 'sfu', { renewal: purpose === 'renew' });
+    return committed === null ? 'quota' : null;
   }
 
   recordTail(userId: string, coverage: LeaseCoverage): Promise<void> {
@@ -143,12 +159,15 @@ export class SfuLeases {
     return exceedsUserLimits(monthSeconds, daySeconds);
   }
 
-  private async admits(purpose: AdmissionPurpose, current: number): Promise<boolean> {
+  private async admission(purpose: AdmissionPurpose, current: number): Promise<LeaseRefusal | null> {
     const { healthy, exhausted, level } = await this.budget.snapshot();
-    if (!healthy || exhausted || (purpose === 'open' && level === 'no-new-calls')) {
-      return false;
+    if (!healthy) {
+      return 'budget-unhealthy';
     }
-    return !(await this.usage.hasOverdueCloses(current - SFU_CLOSE_GRACE_MS, current - SFU_CLOSE_BLOCK_MS));
+    if (exhausted || (purpose === 'open' && level === 'no-new-calls')) {
+      return 'budget-level';
+    }
+    return (await this.usage.hasOverdueCloses(current - SFU_CLOSE_GRACE_MS, current - SFU_CLOSE_BLOCK_MS)) ? 'overdue-closes' : null;
   }
 
   private async recordUnclosed(userId: string, coverage: LeaseCoverage, durationMs: number): Promise<void> {

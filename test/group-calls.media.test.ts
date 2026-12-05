@@ -6,6 +6,8 @@ import { SFU_ANSWER, SFU_OFFER } from './support/fake-sfu.js';
 import { ANSWER, CALL, GB, OTHER_CALL, setup, withPublishers } from './support/group-call-media-fixture.js';
 import { offerOf, publishOf, SSRC_AUDIO_LEVEL } from './support/sdp-fixture.js';
 
+const SCREEN_AUDIO_AFTER_SCREEN = publishOf(['screenAudio'], 1);
+
 describe('group call media authorisation', () => {
   it('refuses another device, another auth session or another call', async () => {
     const s = await setup();
@@ -169,6 +171,96 @@ describe('group call media publishing', () => {
     await expect(s.media.publish(s.actor('bob'), publishOf(['screen']))).resolves.toMatchObject({ tracks: [{ mid: '0', kind: 'screen', ok: true }] });
   });
 
+  it('refuses a screen while another participant claims the screen outside the sfu', async () => {
+    const s = await setup();
+    const claims = vi.fn((callId: string, userId: string) => Promise.resolve(callId === CALL && userId === 'bob'));
+    s.media.useScreenClaims(claims);
+    await s.media.openSession(s.actor('bob'));
+    await expect(s.media.publish(s.actor('bob'), publishOf(['screen']))).rejects.toMatchObject({ code: 'groupCall.screenBusy' });
+    await expect(s.media.publish(s.actor('bob'), publishOf(['audio']))).resolves.toMatchObject({ tracks: [{ ok: true }] });
+    expect(claims).toHaveBeenCalledExactlyOnceWith(CALL, 'bob');
+    await s.publish('alice', ['screen']);
+  });
+
+  it('publishes screen audio with the screen or next to an open screen, never alone', async () => {
+    const s = await setup();
+    const { sessionId } = await s.media.openSession(s.actor('alice'));
+    await expect(s.media.publish(s.actor('alice'), publishOf(['screenAudio']))).rejects.toMatchObject({ code: 'groupCall.invalidState' });
+    expect(s.sfu.count('addLocalTracks')).toBe(0);
+    await expect(s.media.publish(s.actor('alice'), publishOf(['audio', 'camera', 'screen', 'screenAudio']))).resolves.toMatchObject({
+      tracks: [{ ok: true }, { ok: true }, { mid: '2', kind: 'screen', ok: true }, { mid: '3', kind: 'screenAudio', ok: true }],
+    });
+    expect(s.sfu.localRequests[0]?.tracks[3]?.trackName).toMatch(/^screenAudio-[A-Za-z0-9_-]{12}$/);
+    expect((await s.tracksOf(sessionId)).map((track) => track.kind)).toEqual(['audio', 'camera', 'screen', 'screenAudio']);
+
+    await s.publish('stranger', ['screen']);
+    await expect(s.media.publish(s.actor('stranger'), SCREEN_AUDIO_AFTER_SCREEN)).resolves.toMatchObject({ tracks: [{ mid: '1', kind: 'screenAudio', ok: true }] });
+  });
+
+  it('force closes screen audio the sfu accepted when it refused the screen beside it', async () => {
+    const s = await setup();
+    const { sessionId } = await s.media.openSession(s.actor('alice'));
+    vi.spyOn(s.sfu, 'addLocalTracks').mockImplementationOnce((_session, _offer, tracks) =>
+      Promise.resolve({
+        sessionDescription: SFU_ANSWER,
+        requiresImmediateRenegotiation: false,
+        tracks: [{ mid: '', trackName: tracks[0]!.trackName, errorCode: 'bad' }, { mid: tracks[1]!.mid, trackName: tracks[1]!.trackName }],
+      }),
+    );
+    const changed: string[] = [];
+    s.media.onSourcesChanged((callId) => changed.push(callId));
+    await expect(s.media.publish(s.actor('alice'), publishOf(['screen', 'screenAudio']))).resolves.toMatchObject({
+      tracks: [
+        { mid: '0', kind: 'screen', ok: false },
+        { mid: '1', kind: 'screenAudio', ok: false },
+      ],
+    });
+    expect(s.sfu.forceClosed(sessionId)).toEqual(['1']);
+    expect((await s.tracksOf(sessionId)).filter((track) => track.closedAt === null)).toEqual([]);
+    expect(await s.repository.openSources(CALL)).toEqual([]);
+    expect(changed).toEqual([]);
+    await expect(s.media.publish(s.actor('alice'), publishOf(['screen', 'screenAudio'], 2))).resolves.toMatchObject({ tracks: [{ ok: true }, { ok: true }] });
+  });
+
+  it('refuses screen audio once the screen is closing', async () => {
+    const s = await setup();
+    await s.publish('alice', ['screen']);
+    s.sfu.failingCloseMids.add('0');
+    await s.media.close(s.actor('alice'), { mids: ['0'] });
+    await expect(s.media.publish(s.actor('alice'), SCREEN_AUDIO_AFTER_SCREEN)).rejects.toMatchObject({ code: 'groupCall.invalidState' });
+  });
+
+  it('closes the screen audio when the screen closes and keeps it while other tracks close', async () => {
+    const s = await setup();
+    const session = await s.publish('alice', ['audio', 'screen', 'screenAudio']);
+    await s.media.close(s.actor('alice'), { mids: ['0'], sessionDescription: offerOf([{ mid: '1', kind: 'screen' }]) });
+    expect(s.sfu.forceClosed(session)).toEqual([]);
+
+    await s.media.close(s.actor('alice'), { mids: ['1'], sessionDescription: offerOf([{ mid: '2', kind: 'screenAudio' }]) });
+    expect(s.sfu.closes.filter((close) => close.sessionId === session).map((close) => [close.mids, close.offer !== undefined])).toEqual([
+      [['0'], true],
+      [['1'], true],
+      [['2'], false],
+    ]);
+    expect((await s.tracksOf(session)).filter((track) => track.closedAt === null)).toEqual([]);
+    expect(await s.repository.openSources(CALL)).toEqual([]);
+  });
+
+  it('closes the screen and its audio together without closing the audio twice', async () => {
+    const s = await setup();
+    const session = await s.publish('alice', ['screen', 'screenAudio']);
+    await s.media.close(s.actor('alice'), { mids: ['0', '1'] });
+    expect(s.sfu.closes.filter((close) => close.sessionId === session).map((close) => close.mids)).toEqual([['0', '1']]);
+  });
+
+  it('closes the screen audio when the participant leaves', async () => {
+    const s = await setup();
+    const session = await s.publish('alice', ['screen', 'screenAudio']);
+    await s.media.closeParticipant(await s.participantOf('alice'), { tail: false });
+    expect(s.sfu.forceClosed(session).sort()).toEqual(['0', '1']);
+    expect((await s.tracksOf(session)).filter((track) => track.closedAt === null)).toEqual([]);
+  });
+
   it('refuses new sessions, audio and video publishing only once the quota is exhausted', async () => {
     const s = await setup();
     await s.media.openSession(s.actor('alice'));
@@ -299,6 +391,38 @@ describe('group call media pulls', () => {
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'camera' }] })).rejects.toMatchObject({ code: 'groupCall.leaseUnavailable' });
     await s.media.close(s.actor('carol'), { mids: ['2'] });
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'camera' }] })).resolves.toMatchObject({ tracks: [{ mid: '102' }] });
+  });
+
+  it('counts screen audio against audio coverage, without a layer, and frees it when the screen closes', async () => {
+    const s = await setup();
+    const { alice } = await withPublishers(s);
+    await s.media.publish(s.actor('carol'), publishOf(['screen', 'screenAudio'], 2));
+    await s.lease('alice', { audio: 2, video: 3 });
+    const result = await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'screenAudio' }] });
+    expect(result.tracks).toEqual([
+      { userId: 'bob', kind: 'audio', mid: '100' },
+      { userId: 'carol', kind: 'screenAudio', mid: '101' },
+    ]);
+    expect(s.sfu.lastRemoteTracks()[1]).not.toHaveProperty('preferredRid');
+    expect((await s.tracksOf(alice)).find((track) => track.mid === '101')).toMatchObject({ direction: 'pull', kind: 'screenAudio', rid: null });
+    expect(await s.repository.openPullCounts('p-alice')).toEqual({ audio: 2, video: 0 });
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }] })).rejects.toMatchObject({ code: 'groupCall.leaseUnavailable' });
+    await s.media.close(s.actor('carol'), { mids: ['2'] });
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'screenAudio' }] })).rejects.toMatchObject({ code: 'groupCall.notFound' });
+    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'carol', kind: 'audio' }] })).resolves.toMatchObject({ tracks: [{ mid: '102' }] });
+  });
+
+  it('covers every audio, camera and the shared screen with its audio within a full lease', async () => {
+    const s = await setup();
+    await withPublishers(s);
+    await s.media.publish(s.actor('carol'), publishOf(['screen', 'screenAudio'], 2));
+    await s.lease('alice', coverageFor(3, 'normal'));
+    const kinds = ['audio', 'camera'] as const;
+    const tracks = [...kinds.flatMap((kind) => [{ userId: 'bob', kind }, { userId: 'carol', kind }]), { userId: 'carol', kind: 'screen' as const }, { userId: 'carol', kind: 'screenAudio' as const }];
+    const result = await s.media.pull(s.actor('alice'), { tracks });
+    expect(result.tracks.map(({ userId, kind }) => ({ userId, kind }))).toEqual(tracks);
+    expect(result.tracks.every((track) => track.mid !== null)).toBe(true);
+    expect(await s.repository.openPullCounts('p-alice')).toEqual({ audio: 3, video: 3 });
   });
 
   it('keeps counting pulls whose source close is not confirmed', async () => {
@@ -594,7 +718,10 @@ describe('group call media review fixes', () => {
   it('keeps counting pulls of an old session whose force close failed', async () => {
     const s = await setup();
     const { alice } = await withPublishers(s);
-    await s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'audio' }] });
+    await s.media.publish(s.actor('carol'), publishOf(['screen', 'screenAudio'], 2));
+    const everyAudio = [{ userId: 'bob', kind: 'audio' as const }, { userId: 'carol', kind: 'audio' as const }, { userId: 'carol', kind: 'screenAudio' as const }];
+    expect(everyAudio).toHaveLength(coverageFor(3, 'normal').audio);
+    await s.media.pull(s.actor('alice'), { tracks: everyAudio });
     s.sfu.failNext('closeTracks');
     const { sessionId } = await s.media.openSession(s.actor('alice'), { restart: true });
     expect(sessionId).not.toBe(alice);
@@ -604,8 +731,8 @@ describe('group call media review fixes', () => {
     await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'camera' }] })).resolves.toMatchObject({ tracks: [{ userId: 'bob' }] });
     const stale = (await s.tracksOf(alice)).map((track) => track.id);
     await s.repository.markClosed(stale, s.clock.now);
-    await expect(s.media.pull(s.actor('alice'), { tracks: [{ userId: 'bob', kind: 'audio' }, { userId: 'carol', kind: 'audio' }] })).resolves.toMatchObject({
-      tracks: [{ userId: 'bob' }, { userId: 'carol' }],
+    await expect(s.media.pull(s.actor('alice'), { tracks: everyAudio })).resolves.toMatchObject({
+      tracks: [{ userId: 'bob' }, { userId: 'carol' }, { userId: 'carol', kind: 'screenAudio' }],
     });
   });
 

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { registerClientEvents, registerServerEvents } from '../../docs/socket-registry.js';
 import type { AppSocket } from '../../sockets/events.js';
 import { clientTempIdSchema, readClientTempId } from '../../sockets/payloads.js';
+import { runSocketHandler } from '../../sockets/socket-handler.js';
 import {
   callIdSchema,
   createSequentialHandler,
@@ -24,7 +25,12 @@ const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().t
 const joinPayloadSchema = z.object({ callId: callIdSchema, device: deviceSchema });
 const callIdPayloadSchema = z.object({ callId: callIdSchema });
 const groupMediaStateSchema = mediaStateSchema
-  .extend({ screen: z.boolean().optional().openapi({ description: 'true enquanto este aparelho compartilha a tela. Ausente ou false quando não compartilha' }) })
+  .extend({
+    screen: z.boolean().optional().openapi({
+      description:
+        'true while this device shares its screen; absent or false otherwise. Only one participant shares at a time: while another participant shares (flag or SFU screen track), true is stored as false, the rest of the heartbeat still applies and the error event answers with groupCall.screenBusy',
+    }),
+  })
   .openapi({ description: 'Estado do microfone, da câmera e do compartilhamento de tela deste aparelho, repassado a todos os participantes em group-call:state' });
 const heartbeatPayloadSchema = z.object({
   callId: callIdSchema,
@@ -65,7 +71,12 @@ const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-re
 const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
 const sourceIdSchema = z.string().openapi({ description: 'Opaque id of a track this participant publishes on the SFU' });
 const sourcesSchema = z
-  .object({ audio: sourceIdSchema.optional(), camera: sourceIdSchema.optional(), screen: sourceIdSchema.optional() })
+  .object({
+    audio: sourceIdSchema.optional(),
+    camera: sourceIdSchema.optional(),
+    screen: sourceIdSchema.optional(),
+    screenAudio: sourceIdSchema.optional().openapi({ description: 'Audio of the screen share; present only while this participant also publishes screen' }),
+  })
   .openapi({
     description:
       'Tracks this participant publishes on the SFU right now, one opaque id per kind. An id stays the same across broadcasts and changes on every publish and every SFU session restart, so a new id means the track must be pulled again. Absent while nothing is published',
@@ -168,6 +179,13 @@ registerServerEvents(
 export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCallSocketDeps): void {
   const { groupCallService } = deps;
   const handle = createSequentialHandler(socket);
+
+  socket.on('disconnect', () => {
+    runSocketHandler(socket, 'disconnect', () => {
+      const userId = socket.data.userId;
+      return userId ? groupCallService.onSocketDisconnected(socket.id, userId) : undefined;
+    });
+  });
 
   socket.on('group-call:start', (payload) => {
     handle('group-call:start', (actor) => groupCallService.start(actor, startPayloadSchema.parse(payload)));

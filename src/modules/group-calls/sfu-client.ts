@@ -50,6 +50,17 @@ const trackResultSchema = z
 
 const errorResponseSchema = z.object({ errorCode: z.string().optional() });
 
+const failureDetailSchema = z.object({ errorCode: z.string().max(200).optional(), errorDescription: z.string().max(500).optional() });
+
+async function failureDetail(response: Response): Promise<z.output<typeof failureDetailSchema>> {
+  try {
+    const parsed = failureDetailSchema.safeParse(await response.json());
+    return parsed.success ? parsed.data : {};
+  } catch {
+    return {};
+  }
+}
+
 const newSessionResponseSchema = z.object({ sessionId: z.string().min(1) });
 
 const tracksResponseSchema = z
@@ -136,7 +147,7 @@ export function createCloudflareSfuProvider({ appId, appSecret, fetchImpl = fetc
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      logger.warn({ status: response.status }, 'SFU request failed');
+      logger.warn({ status: response.status, method, ...(await failureDetail(response)) }, 'SFU request failed');
       throw new SfuHttpError(response.status);
     }
     const payload: unknown = await response.json();

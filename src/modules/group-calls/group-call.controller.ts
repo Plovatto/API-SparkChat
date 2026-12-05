@@ -7,14 +7,16 @@ import { callIdSchema, deviceSchema } from '../calls/index.js';
 import { MAX_LAYER_UPDATES_PER_REQUEST, MAX_PULLS_PER_REQUEST, MAX_SDP_LENGTH, type GroupCallMediaRoutes, type SfuActor } from './group-call.types.js';
 import { SFU_MAX_TRACKS_PER_REQUEST } from './sfu-client.js';
 
-const MAX_PUBLISHED_TRACKS = 3;
+const MAX_PUBLISHED_TRACKS = 4;
 
 const sessionDescriptionSchema = z
   .object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1).max(MAX_SDP_LENGTH) })
   .strict()
   .openapi('SfuSessionDescription', { description: 'Oferta ou resposta SDP; só VP8 e Opus, sem ssrc-audio-level' });
 const midSchema = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/).openapi({ description: 'mid do transceptor no SDP', example: '0' });
-const trackKindSchema = z.enum(['audio', 'camera', 'screen']);
+const trackKindSchema = z.enum(['audio', 'camera', 'screen', 'screenAudio']).openapi({
+  description: 'screenAudio is the Opus audio of a screen share: published only together with screen or while this participant publishes screen, and closed with it',
+});
 const layerSchema = z.enum(['high', 'low']).openapi({ description: 'Camada da câmera: high (720p até 4 pessoas, 360p de 5 a 8) ou low (360p ou 180p)' });
 const userIdSchema = z.string().min(1).max(64);
 

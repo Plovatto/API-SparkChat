@@ -135,13 +135,24 @@ async function simulateCall(plan: { hours: number; joinsInFirstMinutes: number; 
 describe('sfu lease sizing', () => {
   it('uses the agreed lease times and pull peaks', () => {
     expect([SFU_LEASE_MS, SFU_RENEW_BEFORE_EXPIRY_MS, SFU_CLOSE_GRACE_MS]).toEqual([300_000, 60_000, 120_000]);
-    expect([AUDIO_PULL_PEAK_BYTES_PER_SECOND, VIDEO_PULL_PEAK_BYTES_PER_SECOND]).toEqual([64_000, 1_000_000]);
+    expect([AUDIO_PULL_PEAK_BYTES_PER_SECOND, VIDEO_PULL_PEAK_BYTES_PER_SECOND]).toEqual([80_000, 1_000_000]);
+  });
+
+  it('reserves an audio pull above the opus maximum sent in 10 ms packets with IPv6, UDP, RTP, extension and SRTP headers', () => {
+    const opusMaxBytesPerSecond = 510_000 / 8;
+    const headerBytesPerSecond = 100 * (40 + 8 + 12 + 16 + 10);
+    expect(opusMaxBytesPerSecond + headerBytesPerSecond).toBeLessThanOrEqual(AUDIO_PULL_PEAK_BYTES_PER_SECOND);
   });
 
   it('sizes an 8-person video lease honestly', () => {
     const c = coverageFor(8, 'normal');
-    expect(c).toEqual({ audio: 7, video: 8 });
-    expect(commitmentBytes(null, nextLeaseWindow(c, 0), 0)).toBe(3_548_160_000);
+    expect(c).toEqual({ audio: 8, video: 8 });
+    expect(commitmentBytes(null, nextLeaseWindow(c, 0), 0)).toBe(3_628_800_000);
+  });
+
+  it('reserves one audio pull for the screen share audio next to the screen video, only with someone to pull from', () => {
+    expect(coverageFor(2, 'normal')).toEqual({ audio: 2, video: 2 });
+    expect(coverageFor(1, 'normal')).toEqual({ audio: 0, video: 1 });
   });
 
   it('covers the lease and the close grace', () => {
@@ -154,12 +165,12 @@ describe('sfu lease sizing', () => {
 
   it('charges a renewal only for the extension', () => {
     const first = nextLeaseWindow(coverageFor(8, 'normal'), 0);
-    expect(commitmentBytes(first, nextLeaseWindow(first.coverage, 240_000), 240_000)).toBe(2_027_520_000);
+    expect(commitmentBytes(first, nextLeaseWindow(first.coverage, 240_000), 240_000)).toBe(2_073_600_000);
   });
 
   it('charges a top-up for the added coverage until the current window ends', () => {
     const first = nextLeaseWindow(coverageFor(3, 'normal'), 0);
-    expect(commitmentBytes(first, { coverage: coverageFor(4, 'normal'), coveredUntil: first.coveredUntil }, 60_000)).toBe(Math.ceil(1_064_000 * 360));
+    expect(commitmentBytes(first, { coverage: coverageFor(4, 'normal'), coveredUntil: first.coveredUntil }, 60_000)).toBe(Math.ceil(1_080_000 * 360));
   });
 
   it('never credits coverage that shrinks', () => {
@@ -169,10 +180,10 @@ describe('sfu lease sizing', () => {
   });
 
   it.each<[QuotaLevel]>([['high-usage'], ['no-new-calls']])('keeps video in the coverage at %s', (level) => {
-    expect(coverageFor(8, level)).toEqual({ audio: 7, video: 8 });
+    expect(coverageFor(8, level)).toEqual({ audio: 8, video: 8 });
   });
 
-  it('covers no video once exhausted', () => {
+  it('covers no video and no screen audio once exhausted', () => {
     expect(coverageFor(8, 'exhausted')).toEqual({ audio: 7, video: 0 });
   });
 

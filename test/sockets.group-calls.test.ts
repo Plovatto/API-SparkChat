@@ -30,6 +30,7 @@ import {
   stateOf,
   stateWith,
   tab,
+  type ErrorEvent,
   type Harness,
   type Member,
 } from './support/group-call-scenario.js';
@@ -233,6 +234,25 @@ describe('group call lifecycle', () => {
     expect(await capped).toMatchObject({ callId: long, reason: 'max-duration' });
   });
 
+  it('broadcasts live false when a participant socket disconnects and live true on resume', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    const liveOf = (state: GroupCallStatePayload) => state.participants.find((participant) => participant.userId === bob.id)?.live;
+
+    const dropped = stateWith(alice.client, (state) => liveOf(state) === false);
+    bob.client.disconnect();
+    const state = await dropped;
+    expect(ids(state)).toEqual([alice.id, bob.id]);
+
+    const restored = stateWith(alice.client, (received) => liveOf(received) === true);
+    const bobTab = await tab(h, bob);
+    bobTab.emit('group-call:sync', { device: bob.device });
+    expect(liveOf(await restored)).toBe(true);
+  });
+
   it('removes a silent disconnected participant after 180 s', async () => {
     const h = await setup();
     const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
@@ -341,7 +361,7 @@ describe('group call lifecycle', () => {
       [carol.id, 'open', true],
     ]);
     const leased = await liveRows(h, callId);
-    expect(leased.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[2, 3], [2, 3], [2, 3]]);
+    expect(leased.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[3, 3], [3, 3], [3, 3]]);
     const coveredUntil = leased.map((row) => row.leaseCoveredUntil);
 
     await meterAt(h, 860 * GB);
@@ -353,9 +373,9 @@ describe('group call lifecycle', () => {
       [carol.id, 'top-up', true],
       [dave.id, 'join', true],
     ]);
-    expect(media(h).grants[3]?.previous).toEqual({ coverage: { audio: 2, video: 3 }, coveredUntil: coveredUntil[0] });
+    expect(media(h).grants[3]?.previous).toEqual({ coverage: { audio: 3, video: 3 }, coveredUntil: coveredUntil[0] });
     const rows = await liveRows(h, callId);
-    expect(rows.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[3, 4], [3, 4], [3, 4], [3, 4]]);
+    expect(rows.map((row) => [row.leaseAudio, row.leaseVideo])).toEqual([[4, 4], [4, 4], [4, 4], [4, 4]]);
     expect(rows.slice(0, 3).map((row) => row.leaseCoveredUntil)).toEqual(coveredUntil);
   });
 
@@ -393,22 +413,39 @@ describe('group call lifecycle', () => {
   });
 });
 
+async function sfuActor(h: Harness, callId: string, user: Member): Promise<SfuActor> {
+  const [row] = (await liveRows(h, callId)).filter((participant) => participant.userId === user.id);
+  if (!row) {
+    throw new Error('participant not found');
+  }
+  return { userId: user.id, authSessionId: row.authSessionId, callId, device: row.deviceToken };
+}
+
+const sharing = { muted: false, camera: true, screen: true };
+
 describe('group call screen share flag', () => {
+  const mediaOf = (state: GroupCallStatePayload, user: Member) => state.participants.find((participant) => participant.userId === user.id)?.media;
+
+  async function shareScreen(user: Member, watcher: Member, callId: string): Promise<void> {
+    const shared = stateWith(watcher.client, (state) => mediaOf(state, user)?.screen === true);
+    user.client.emit('group-call:heartbeat', { callId, device: user.device, media: sharing });
+    await shared;
+  }
+
   it('broadcasts who is sharing the screen from the heartbeat media state', async () => {
     const h = await setup();
     const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
     const roomId = await groupOf(h, alice, [bob]);
     const callId = await start(alice, roomId);
     await join(bob, callId);
-    const mediaOf = (state: { participants: { userId: string; media?: unknown }[] }) => state.participants.find((participant) => participant.userId === alice.id)?.media;
 
-    const sharing = stateWith(bob.client, (state) => mediaOf(state) !== undefined);
-    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: true } });
-    expect(mediaOf(await sharing)).toEqual({ muted: false, camera: true, screen: true });
+    const shared = stateWith(bob.client, (state) => mediaOf(state, alice) !== undefined);
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: sharing });
+    expect(mediaOf(await shared, alice)).toEqual(sharing);
 
-    const stopped = stateWith(bob.client, (state) => (mediaOf(state) as { screen?: boolean } | undefined)?.screen === undefined);
+    const stopped = stateWith(bob.client, (state) => mediaOf(state, alice)?.screen === undefined);
     alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: false } });
-    expect(mediaOf(await stopped)).toEqual({ muted: false, camera: true });
+    expect(mediaOf(await stopped, alice)).toEqual({ muted: false, camera: true });
 
     const states = collectEvents(bob.client, 'group-call:state');
     alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true } });
@@ -424,17 +461,96 @@ describe('group call screen share flag', () => {
     const error = await errorOf(alice.client, 'group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: 'yes' } });
     expect(error.code).toBe('validation.invalidPayload');
   });
+
+  it('keeps the screen for the first sharer, applies the rest of a refused heartbeat and frees the screen once they stop', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    await shareScreen(alice, bob, callId);
+
+    const bobMedia = stateWith(alice.client, (state) => mediaOf(state, bob) !== undefined);
+    const refused = await errorOf(bob.client, 'group-call:heartbeat', { callId, device: bob.device, media: { muted: true, camera: false, screen: true } });
+    expect(refused.code).toBe('groupCall.screenBusy');
+    const state = await bobMedia;
+    expect(mediaOf(state, bob)).toEqual({ muted: true, camera: false });
+    expect(mediaOf(state, alice)).toEqual(sharing);
+
+    const stopped = stateWith(bob.client, (received) => mediaOf(received, alice)?.screen === undefined);
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: { muted: false, camera: true, screen: false } });
+    await stopped;
+    await shareScreen(bob, alice, callId);
+  });
+
+  it('gives the screen flag to only one of two participants sharing at once', async () => {
+    const h = await setup();
+    const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
+    const roomId = await groupOf(h, alice, [bob]);
+    const callId = await start(alice, roomId);
+    await join(bob, callId);
+    const errors = collectEvents<ErrorEvent>(alice.client, 'error');
+    const bobErrors = collectEvents<ErrorEvent>(bob.client, 'error');
+
+    alice.client.emit('group-call:heartbeat', { callId, device: alice.device, media: sharing });
+    bob.client.emit('group-call:heartbeat', { callId, device: bob.device, media: sharing });
+    await vi.waitFor(() => expect([...errors, ...bobErrors]).toEqual([expect.objectContaining({ code: 'groupCall.screenBusy', event: 'group-call:heartbeat' })]));
+    const state = await stateOf(alice);
+    expect(state?.participants.filter((participant) => participant.media?.screen === true)).toHaveLength(1);
+  });
+
+  it('refuses the screen flag while another participant publishes a screen on the sfu', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const actor = await sfuActor(h, callId, alice);
+    await media(h).openSession(actor);
+    await media(h).publish(actor, publishOf(['screen']));
+
+    const refused = await errorOf(bob.client, 'group-call:heartbeat', { callId, device: bob.device, media: sharing });
+    expect(refused.code).toBe('groupCall.screenBusy');
+  });
+
+  it('refuses the screen flag that arrives while another participant is publishing a screen', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const actor = await sfuActor(h, callId, bob);
+    await media(h).openSession(actor);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const addLocal = h.groupSfu.addLocalTracks.bind(h.groupSfu);
+    const adding = vi.spyOn(h.groupSfu, 'addLocalTracks').mockImplementationOnce(async (...args) => {
+      await gate;
+      return addLocal(...args);
+    });
+    const publishing = media(h).publish(actor, publishOf(['screen']));
+    await vi.waitFor(() => expect(adding).toHaveBeenCalled());
+
+    const touched = vi.spyOn(h.groupCallRepository, 'touchHeartbeat');
+    const refused = errorOf(alice.client, 'group-call:heartbeat', { callId, device: alice.device, media: sharing });
+    await vi.waitFor(() => expect(touched).toHaveBeenCalled());
+    await settle();
+    release();
+
+    expect((await refused).code).toBe('groupCall.screenBusy');
+    await expect(publishing).resolves.toMatchObject({ tracks: [{ kind: 'screen', ok: true }] });
+    const state = await stateOf(bob);
+    expect(state ? mediaOf(state, alice)?.screen : undefined).toBeUndefined();
+    const again = await errorOf(alice.client, 'group-call:heartbeat', { callId, device: alice.device, media: sharing });
+    expect(again.code).toBe('groupCall.screenBusy');
+  });
+
+  it('refuses a screen publish on the sfu while another participant holds the screen flag', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    await shareScreen(alice, bob, callId);
+    const actor = await sfuActor(h, callId, bob);
+    await media(h).openSession(actor);
+
+    await expect(media(h).publish(actor, publishOf(['screen', 'screenAudio']))).rejects.toMatchObject({ code: 'groupCall.screenBusy' });
+    await expect(media(h).publish(actor, publishOf(['audio']))).resolves.toMatchObject({ tracks: [{ ok: true }] });
+  });
 });
 
 describe('group call sfu sources', () => {
-  async function sfuActor(h: Harness, callId: string, user: Member): Promise<SfuActor> {
-    const [row] = (await liveRows(h, callId)).filter((participant) => participant.userId === user.id);
-    if (!row) {
-      throw new Error('participant not found');
-    }
-    return { userId: user.id, authSessionId: row.authSessionId, callId, device: row.deviceToken };
-  }
-
   const sourcesOf = (state: GroupCallStatePayload, user: Member) => state.participants.find((participant) => participant.userId === user.id)?.sources;
 
   it('broadcasts the published source ids after a publish, an unpublish and a restart', async () => {
@@ -461,6 +577,22 @@ describe('group call sfu sources', () => {
     const republished = stateWith(bob.client, (state) => sourcesOf(state, alice)?.camera !== undefined);
     await media(h).publish(actor, publishOf(['camera']));
     expect(sourcesOf(await republished, alice)?.camera).not.toBe(first?.camera);
+  });
+
+  it('broadcasts the screen audio source with the screen and drops both when the screen closes', async () => {
+    const { h, alice, bob, callId } = await sfuCall();
+    const actor = await sfuActor(h, callId, alice);
+    await media(h).openSession(actor);
+
+    const published = stateWith(bob.client, (state) => sourcesOf(state, alice)?.screenAudio !== undefined);
+    await media(h).publish(actor, publishOf(['screen', 'screenAudio']));
+    expect(Object.keys(sourcesOf(await published, alice) ?? {}).sort()).toEqual(['screen', 'screenAudio']);
+
+    const closed = stateWith(bob.client, (state) => sourcesOf(state, alice) === undefined);
+    await media(h).close(actor, { mids: ['0'] });
+    await closed;
+    const synced = await stateOf(bob);
+    expect(synced ? sourcesOf(synced, alice) : undefined).toBeUndefined();
   });
 });
 

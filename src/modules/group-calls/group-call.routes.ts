@@ -59,18 +59,18 @@ function json(description: string, schema: z.ZodType) {
 registerSfuPath('session', 'Abre (ou devolve) a sessão SFU deste participante; com restart, fecha a atual e abre outra. Exige cobertura de mídia', sfuSessionRequestSchema, json('Sessão SFU', sfuSessionResponseSchema));
 registerSfuPath(
   'publish',
-  'Publica até 3 faixas (áudio, câmera com simulcast h/l, tela sem simulcast); os nomes das faixas são gerados pelo servidor',
+  'Publishes up to 4 tracks (audio, camera with h/l simulcast, screen without simulcast, screenAudio only with screen); the server generates the track names. Only one participant shares the screen at a time: screen answers 409 groupCall.screenBusy while another participant shares, and screenAudio without an open screen answers 409 groupCall.invalidState',
   sfuPublishRequestSchema,
   json('Resposta SDP e resultado de cada faixa', sfuPublishResponseSchema),
 );
 registerSfuPath(
   'pull',
-  'Recebe até 16 faixas de outros participantes da mesma chamada, dentro da cobertura de mídia; câmera em camada baixa a partir de 60% da cota',
+  'Receives up to 16 tracks of other participants in the same call, within the media coverage (audio and screenAudio count as audio, camera and screen as video); camera on the low layer from 60% of the quota',
   sfuPullRequestSchema,
   json('Oferta SDP do SFU e o mid de cada faixa (null quando falhou)', sfuPullResponseSchema),
 );
 registerSfuPath('renegotiate', 'Envia a resposta SDP a uma oferta do SFU', sfuRenegotiateRequestSchema, { 204: { description: 'Resposta repassada ao SFU' } });
-registerSfuPath('close', 'Fecha faixas próprias pelo mid, com oferta SDP opcional', sfuCloseRequestSchema, json('Resposta SDP quando houve oferta', sfuCloseResponseSchema));
+registerSfuPath('close', 'Closes own tracks by mid, with an optional SDP offer; closing screen also closes the screenAudio published with it', sfuCloseRequestSchema, json('Resposta SDP quando houve oferta', sfuCloseResponseSchema));
 registerSfuPath('layers', 'Troca a camada das câmeras recebidas (baixa a partir de 60% da cota)', sfuLayersRequestSchema, { 204: { description: 'Camadas atualizadas' } });
 
 export function createGroupCallRouter(userService: UserService, media: GroupCallMediaRoutes): Router {

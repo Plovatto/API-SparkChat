@@ -2,7 +2,13 @@ import type { groupCallInvites, groupCallParticipants, groupCalls, groupCallSfuS
 import { HEARTBEAT_TIMEOUT_MS, type CallKind } from '../calls/index.js';
 import type { AdmissionPurpose, LeaseWindow } from './sfu-lease.js';
 
-export type SfuTrackKind = 'audio' | 'camera' | 'screen';
+export type SfuTrackKind = 'audio' | 'camera' | 'screen' | 'screenAudio';
+
+const AUDIO_TRACK_KINDS: ReadonlySet<string> = new Set<SfuTrackKind>(['audio', 'screenAudio']);
+
+export function isAudioKind(kind: string): boolean {
+  return AUDIO_TRACK_KINDS.has(kind);
+}
 
 export type SimulcastLayer = 'high' | 'low';
 
@@ -105,6 +111,8 @@ export interface PublishedSource {
 
 export type SourcesListener = (callId: string) => void;
 
+export type ScreenClaims = (callId: string, userId: string) => Promise<boolean>;
+
 export interface CountedPull {
   track: SfuTrackRecord;
   sourceClosing: boolean;
@@ -165,4 +173,6 @@ export interface GroupCallMediaControl {
   closeLeftovers(): Promise<void>;
   maintainLeftovers(): Promise<void>;
   onSourcesChanged(listener: SourcesListener): void;
+  useScreenClaims(claims: ScreenClaims): void;
+  screenExclusive<T>(callId: string, task: () => Promise<T>): Promise<T>;
 }

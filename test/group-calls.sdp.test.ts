@@ -56,6 +56,14 @@ describe('sfu publish offers', () => {
     expect(() => assertPublishOffer(offerOf([audio, camera, screen]), [audio, camera, screen])).not.toThrow();
   });
 
+  it('accepts screen audio only as an opus audio section without layers', () => {
+    const screenAudio = { mid: '3', kind: 'screenAudio' as const };
+    expect(() => assertPublishOffer(offerOf([screen, screenAudio]), [screen, screenAudio])).not.toThrow();
+    rejects([{ ...screenAudio, media: 'video' }], [screenAudio]);
+    rejects([{ ...screenAudio, codecs: ['PCMU/8000'] }], [screenAudio]);
+    rejects([{ ...screenAudio, rids: ['h', 'l'] }], [screenAudio]);
+  });
+
   it('accepts sendrecv, sections the request does not declare and a paused rid', () => {
     const sections = [{ ...audio, direction: 'sendrecv' }, { ...camera, simulcast: 'send h;~l' }, { mid: '7', kind: 'camera' as const, direction: 'recvonly', rids: null }];
     expect(() => assertPublishOffer(offerOf(sections), [audio, camera])).not.toThrow();
