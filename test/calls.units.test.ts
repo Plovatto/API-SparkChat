@@ -353,6 +353,13 @@ describe('cloudflare turn provider', () => {
     await expect(provider.revoke('x')).rejects.toThrow();
   });
 
+  it('treats a credential Cloudflare no longer knows as already revoked', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse({}, 404));
+    const provider = createCloudflareTurnProvider({ keyId: 'k', apiToken: 't', fetchImpl });
+
+    await expect(provider.revoke('expired-user')).resolves.toBeUndefined();
+  });
+
   it('keeps servers on other ports and drops empty entries', () => {
     expect(stripPort53([{ urls: ['turn:a:53'] }, { urls: ['turn:a:5349', 'turn:a:53?transport=udp'], username: 'u', credential: 'c' }])).toEqual([
       { urls: ['turn:a:5349'], username: 'u', credential: 'c' },
