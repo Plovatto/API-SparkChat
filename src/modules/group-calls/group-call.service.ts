@@ -58,6 +58,7 @@ import {
   type GroupParticipantRecord,
   type GroupTopology,
   type MaintainedCall,
+  type NewInvite,
   type NewParticipant,
   type ParticipantLease,
   type PublishedSource,
@@ -146,15 +147,30 @@ export class GroupCallService {
   }
 
   async available(target: GroupCallTarget = 'direct'): Promise<boolean> {
+    return (await this.unavailability(target)) === null;
+  }
+
+  private async unavailability(target: GroupCallTarget): Promise<string | null> {
     if (!this.isEnabled()) {
-      return false;
+      return 'disabled';
     }
     const { healthy, exhausted, level } = await this.budget.snapshot();
-    if (!healthy || exhausted || (target === 'direct' && level === 'no-new-calls')) {
-      return false;
+    if (!healthy) {
+      return 'budget-unhealthy';
+    }
+    if (exhausted || (target === 'direct' && level === 'no-new-calls')) {
+      return 'budget-level';
     }
     const now = this.now();
-    return !(await this.repository.hasOverdueCloses(now - SFU_CLOSE_GRACE_MS, now - SFU_CLOSE_BLOCK_MS));
+    return (await this.repository.hasOverdueCloses(now - SFU_CLOSE_GRACE_MS, now - SFU_CLOSE_BLOCK_MS)) ? 'overdue-closes' : null;
+  }
+
+  private async requireAvailable(target: GroupCallTarget, stage: string): Promise<void> {
+    const reason = await this.unavailability(target);
+    if (reason !== null) {
+      logger.warn({ reason, stage }, 'Group calls unavailable');
+      throw AppError.of('groupCall.unavailable');
+    }
   }
 
   availability(): Promise<boolean> {
@@ -197,9 +213,7 @@ export class GroupCallService {
     if (!this.limiter.canStart(actor.userId, room.id)) {
       throw AppError.of('call.rateLimited');
     }
-    if (!(await this.available())) {
-      throw AppError.of('groupCall.unavailable');
-    }
+    await this.requireAvailable('direct', 'start');
     const authSessionId = this.authSessionOf(actor);
     await this.queue.run(input.callId, async () => {
       if (await this.repository.findById(input.callId)) {
@@ -237,21 +251,38 @@ export class GroupCallService {
     this.requireEnabled();
     const authSessionId = this.authSessionOf(actor);
     await this.queue.run(input.callId, async () => {
-      const found = await this.repository.findById(input.callId);
-      if (found?.state === 'pending') {
-        await this.acceptUpgrade(found, actor, input.device, authSessionId);
-        return;
+      try {
+        await this.enterCall(actor, input, authSessionId);
+      } catch (error) {
+        await this.dropUnansweredInvite(input.callId, actor.userId);
+        throw error;
       }
-      const call = await this.requireActiveCall(input.callId);
-      const participants = await this.repository.activeParticipants(call.id);
-      await this.requireMayJoin(call, actor.userId, participants);
-      const existing = participants.find((participant) => participant.userId === actor.userId);
-      if (existing) {
-        await this.transfer(call, existing, participants, actor, input.device, authSessionId);
-        return;
-      }
-      await this.admit(call, participants, actor, input.device, authSessionId);
     });
+  }
+
+  private async enterCall(actor: CallActor, input: { callId: string; device: string }, authSessionId: string): Promise<void> {
+    const found = await this.repository.findById(input.callId);
+    if (found?.state === 'pending') {
+      await this.acceptUpgrade(found, actor, input.device, authSessionId);
+      return;
+    }
+    const call = await this.requireActiveCall(input.callId);
+    const participants = await this.repository.activeParticipants(call.id);
+    await this.requireMayJoin(call, actor.userId, participants);
+    const existing = participants.find((participant) => participant.userId === actor.userId);
+    if (existing) {
+      await this.transfer(call, existing, participants, actor, input.device, authSessionId);
+      return;
+    }
+    await this.admit(call, participants, actor, input.device, authSessionId);
+  }
+
+  private async dropUnansweredInvite(callId: string, userId: string): Promise<void> {
+    const invite = await this.repository.findRingingInvite(callId, userId, this.nowIso());
+    if (invite && (await this.repository.settleInvite(invite.id, 'cancelled'))) {
+      this.endRing(callId, userId, 'cancelled');
+      await this.announceInvite(callId, userId, 'expired');
+    }
   }
 
   async decline(actor: CallActor, callId: string): Promise<void> {
@@ -270,9 +301,7 @@ export class GroupCallService {
     this.requireEnabled();
     const context = await this.inviteContext(actor, input.callId, input.device);
     requireGroupCapable(context.source);
-    if (!(await this.available(context.target))) {
-      throw AppError.of('groupCall.unavailable');
-    }
+    await this.requireAvailable(context.target, 'invite');
     if (!this.limiter.canStart(actor.userId, input.inviteeId)) {
       throw AppError.of('call.rateLimited');
     }
@@ -815,9 +844,7 @@ export class GroupCallService {
     if (await this.callService.isBusy(actor.userId)) {
       throw AppError.of('call.alreadyInCall');
     }
-    if (!(await this.available('direct'))) {
-      throw AppError.of('groupCall.unavailable');
-    }
+    await this.requireAvailable('direct', 'accept');
     const holders = members.map(({ participant }) => ({ participantId: participant.id, userId: participant.userId, lease: null }));
     const granted = await this.requireMedia().grantLeases(call.id, holders, holders.length, 'open');
     if (!granted.granted || holders.some((holder) => !granted.leases.has(holder.participantId))) {
@@ -942,16 +969,18 @@ export class GroupCallService {
     if (await this.callService.isBusy(inviteeId)) {
       throw AppError.of('call.peerBusy');
     }
-    const ringExpiresAtMs = nowMs + RING_TIMEOUT_MS;
-    const ringExpiresAt = new Date(ringExpiresAtMs).toISOString();
-    const inviteId = randomUUID();
-    if ((await this.repository.addInvites([{ id: inviteId, callId: current.id, inviterId: actor.userId, inviteeId, createdAt: nowIso, expiresAt: ringExpiresAt }])) === 0) {
-      emitToUser(this.io, actor.userId).emit('group-call:invite-update', { callId: current.id, inviteeId, outcome: 'ringing' });
-      return;
+    const fresh: NewInvite = { id: randomUUID(), callId: current.id, inviterId: actor.userId, inviteeId, createdAt: nowIso, expiresAt: new Date(nowMs + RING_TIMEOUT_MS).toISOString() };
+    const invite = await this.placeInvite(fresh, nowIso);
+    if (!invite) {
+      throw AppError.of('groupCall.invalidState');
     }
+    const ringExpiresAt = invite.expiresAt;
+    const ringExpiresAtMs = Date.parse(ringExpiresAt);
     const room = await this.invitableRoom(actor.userId, inviteeId, context.userIds);
     if (!room) {
-      await this.repository.settleInvite(inviteId, 'cancelled');
+      if (invite.id === fresh.id) {
+        await this.repository.settleInvite(invite.id, 'cancelled');
+      }
       throw AppError.of('groupCall.inviteRefused');
     }
     this.limiter.recordRing(current.id, actor.userId);
@@ -960,6 +989,20 @@ export class GroupCallService {
     emitToUser(this.io, inviteeId).emit('group-call:incoming', payload);
     this.push?.incomingCall({ userId: inviteeId, callId: current.id, roomId: room.id, kind: current.kind, ringExpiresAtMs, group: true });
     this.emitInviteUpdate(context.userIds, { callId: current.id, inviteeId, outcome: 'ringing' });
+  }
+
+  private async placeInvite(fresh: NewInvite, nowIso: string): Promise<NewInvite | null> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if ((await this.repository.addInvites([fresh])) > 0) {
+        return fresh;
+      }
+      const ringing = await this.repository.findRingingInvite(fresh.callId, fresh.inviteeId, nowIso);
+      if (ringing) {
+        return ringing;
+      }
+      await this.expireRingingInvites();
+    }
+    return null;
   }
 
   private async invitableRoom(inviterId: string, inviteeId: string, userIds: string[]): Promise<RoomRecord | null> {
@@ -1074,7 +1117,7 @@ export class GroupCallService {
     if (previous !== undefined && previous !== actor.socketId) {
       this.io.to(previous).emit('group-call:transferred', { callId: call.id });
     }
-    await this.closeParticipantMedia(participant, true);
+    this.closeParticipantMedia(participant, true);
     await this.dropRelayCredentials([participant]);
     await this.advanceTopology(call, { type: 'participants', active: userIdsOf(participants), now: nowMs });
     await this.broadcastState(call.id);
@@ -1094,7 +1137,7 @@ export class GroupCallService {
     this.forgetRelays(call.id);
     emitToUser(this.io, left.userId).emit('group-call:left', { callId: call.id, reason });
     if (options.closeMedia) {
-      await this.closeParticipantMedia(left, false);
+      this.closeParticipantMedia(left, false);
     }
     await this.dropRelayCredentials([left]);
     const remaining = await this.repository.activeParticipants(call.id);
@@ -1131,7 +1174,7 @@ export class GroupCallService {
     }
     this.limiter.forgetCall(callId);
     if (options.closeMedia) {
-      await this.closeCallMedia(callId);
+      this.closeCallMedia(callId);
     }
     await this.dropRelayCredentials(participants);
     const payload = { callId, reason, endedAt: ended.endedAt ?? nowIso };
@@ -1158,7 +1201,7 @@ export class GroupCallService {
       await this.followTopology(call.id, step.state.topology, event.now);
     }
     if (step.closeSfu) {
-      await this.closeCallMedia(call.id);
+      this.closeCallMedia(call.id);
     }
     return moved;
   }
@@ -1446,26 +1489,16 @@ export class GroupCallService {
     this.push?.callEnded({ userId, callId, reason });
   }
 
-  private async closeParticipantMedia(participant: GroupParticipantRecord, tail: boolean): Promise<void> {
-    if (!this.media) {
-      return;
-    }
-    try {
-      await this.media.closeParticipant(participant, { tail });
-    } catch (err) {
+  private closeParticipantMedia(participant: GroupParticipantRecord, tail: boolean): void {
+    this.media?.closeParticipant(participant, { tail }).catch((err: unknown) => {
       logger.error({ err, callId: participant.callId }, 'Failed to close the media of a group call participant');
-    }
+    });
   }
 
-  private async closeCallMedia(callId: string): Promise<void> {
-    if (!this.media) {
-      return;
-    }
-    try {
-      await this.media.closeCall(callId);
-    } catch (err) {
+  private closeCallMedia(callId: string): void {
+    this.media?.closeCall(callId).catch((err: unknown) => {
       logger.error({ err, callId }, 'Failed to close the media of a group call');
-    }
+    });
   }
 
   private async followRelayRoute(participant: GroupParticipantRecord, relayed: boolean, nowIso: string): Promise<void> {

@@ -230,9 +230,17 @@ describe('upgrading a live 1:1 call', () => {
     const { alice, carol, roomAB, oneToOneId } = await upgradeScene(h);
     clock.now += 59_000;
     const { callId } = await invite(alice, oneToOneId, carol);
+    await settle();
     await meterAt(h, 860 * GB, 2_000);
+    const aliceUpdates = collectEvents<InviteUpdate>(alice.client, 'group-call:invite-update');
+    const carolTab = await tab(h, carol);
+    const ringEndedOnOtherTab = waitForEvent(carolTab, 'group-call:ring-ended');
 
     expect((await errorOf(carol.client, 'group-call:join', { callId, device: carol.device })).code).toBe('groupCall.unavailable');
+    expect(await ringEndedOnOtherTab).toEqual({ callId });
+    await settle();
+    expect(aliceUpdates).toEqual([{ callId, inviteeId: carol.id, outcome: 'expired' }]);
+    expect(await h.groupCallRepository.findRingingInvite(callId, carol.id, new Date(clock.now).toISOString())).toBeNull();
     expect(LIVE_STATES).toContain(await stateOfCall(h, oneToOneId));
     expect(await h.groupCallRepository.findById(callId)).toMatchObject({ state: 'pending' });
     expect(await liveRows(h, callId)).toEqual([]);
@@ -305,6 +313,31 @@ describe('upgrading a live 1:1 call', () => {
 
     expect((await errorOf(dave.client, 'group-call:invite', inviteOf(dave, callId, guests[4]!))).code).toBe('groupCall.full');
     expect(media(h).grants.filter((grant) => grant.purpose === 'join').length).toBe(1);
+  });
+
+  it('rings the invitee again when someone repeats an invite that is still ringing', async () => {
+    const h = await setup();
+    const { alice, bob, carol, oneToOneId } = await upgradeScene(h);
+    await privateRoom(h, bob, carol);
+    const first = await invite(alice, oneToOneId, carol);
+    clock.now += 10_000;
+
+    const again = await invite(bob, oneToOneId, carol);
+
+    expect(again).toEqual({ ...first, invitedBy: bob.id });
+    expect(await h.groupCallRepository.ringingInvites(first.callId, new Date(clock.now).toISOString())).toHaveLength(1);
+  });
+
+  it('rings again when an expired invite was not swept yet', async () => {
+    const h = await setup();
+    const { alice, carol, oneToOneId } = await upgradeScene(h);
+    const first = await invite(alice, oneToOneId, carol);
+    clock.now += 46_000;
+
+    const again = await invite(alice, oneToOneId, carol);
+
+    expect(again.callId).toBe(first.callId);
+    expect(again.ringExpiresAt).toBe(new Date(clock.now + 45_000).toISOString());
   });
 
   it('tells the inviters when an invite is declined or expires', async () => {

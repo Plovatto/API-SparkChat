@@ -353,6 +353,7 @@ export class GroupCallMedia implements GroupCallMediaControl, GroupCallMediaRout
         continue;
       }
       if (plan.lease.window.coverage.audio + plan.lease.window.coverage.video === 0) {
+        logger.warn({ reason: 'no-coverage', level, purpose }, 'SFU lease refused');
         granted = false;
         continue;
       }
