@@ -315,17 +315,35 @@ describe('upgrading a live 1:1 call', () => {
     expect(media(h).grants.filter((grant) => grant.purpose === 'join').length).toBe(1);
   });
 
-  it('rings the invitee again when someone repeats an invite that is still ringing', async () => {
+  it('replaces a still ringing invite with a fresh one from whoever repeats it', async () => {
     const h = await setup();
     const { alice, bob, carol, oneToOneId } = await upgradeScene(h);
     await privateRoom(h, bob, carol);
     const first = await invite(alice, oneToOneId, carol);
-    clock.now += 10_000;
+    clock.now += 40_000;
 
     const again = await invite(bob, oneToOneId, carol);
 
-    expect(again).toEqual({ ...first, invitedBy: bob.id });
-    expect(await h.groupCallRepository.ringingInvites(first.callId, new Date(clock.now).toISOString())).toHaveLength(1);
+    expect(again).toEqual({ ...first, invitedBy: bob.id, ringExpiresAt: new Date(clock.now + 45_000).toISOString() });
+    const ringing = await h.groupCallRepository.ringingInvites(first.callId, new Date(clock.now).toISOString());
+    expect(ringing.map((row) => row.inviterId)).toEqual([bob.id]);
+  });
+
+  it('keeps the participant and the invite when a join fails after it was written', async () => {
+    const h = await setup();
+    const { carol, callId } = await upgraded(h);
+    const dave = await member(h, 'Daveo');
+    await privateRoom(h, carol, dave);
+    await invite(carol, callId, dave);
+    vi.spyOn(h.groupCallRepository, 'bumpEpoch').mockRejectedValueOnce(new Error('database blip'));
+    const ringEnded = collectEvents(dave.client, 'group-call:ring-ended');
+
+    await errorOf(dave.client, 'group-call:join', { callId, device: dave.device });
+    await settle();
+
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toContain(dave.id);
+    expect(await h.groupCallRepository.findRingingInvite(callId, dave.id, new Date(clock.now).toISOString())).not.toBeNull();
+    expect(ringEnded).toEqual([]);
   });
 
   it('rings again when an expired invite was not swept yet', async () => {

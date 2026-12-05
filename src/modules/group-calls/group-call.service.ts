@@ -278,10 +278,17 @@ export class GroupCallService {
   }
 
   private async dropUnansweredInvite(callId: string, userId: string): Promise<void> {
-    const invite = await this.repository.findRingingInvite(callId, userId, this.nowIso());
-    if (invite && (await this.repository.settleInvite(invite.id, 'cancelled'))) {
-      this.endRing(callId, userId, 'cancelled');
-      await this.announceInvite(callId, userId, 'expired');
+    try {
+      if (await this.participantOf(callId, userId)) {
+        return;
+      }
+      const invite = await this.repository.findRingingInvite(callId, userId, this.nowIso());
+      if (invite && (await this.repository.settleInvite(invite.id, 'cancelled'))) {
+        this.endRing(callId, userId, 'cancelled');
+        await this.announceInvite(callId, userId, 'expired');
+      }
+    } catch (err) {
+      logger.error({ err, callId }, 'Failed to release the invite of a failed group call join');
     }
   }
 
@@ -970,17 +977,14 @@ export class GroupCallService {
       throw AppError.of('call.peerBusy');
     }
     const fresh: NewInvite = { id: randomUUID(), callId: current.id, inviterId: actor.userId, inviteeId, createdAt: nowIso, expiresAt: new Date(nowMs + RING_TIMEOUT_MS).toISOString() };
-    const invite = await this.placeInvite(fresh, nowIso);
-    if (!invite) {
+    if (!(await this.placeInvite(fresh, nowIso))) {
       throw AppError.of('groupCall.invalidState');
     }
-    const ringExpiresAt = invite.expiresAt;
+    const ringExpiresAt = fresh.expiresAt;
     const ringExpiresAtMs = Date.parse(ringExpiresAt);
     const room = await this.invitableRoom(actor.userId, inviteeId, context.userIds);
     if (!room) {
-      if (invite.id === fresh.id) {
-        await this.repository.settleInvite(invite.id, 'cancelled');
-      }
+      await this.repository.settleInvite(fresh.id, 'cancelled');
       throw AppError.of('groupCall.inviteRefused');
     }
     this.limiter.recordRing(current.id, actor.userId);
@@ -991,18 +995,19 @@ export class GroupCallService {
     this.emitInviteUpdate(context.userIds, { callId: current.id, inviteeId, outcome: 'ringing' });
   }
 
-  private async placeInvite(fresh: NewInvite, nowIso: string): Promise<NewInvite | null> {
+  private async placeInvite(fresh: NewInvite, nowIso: string): Promise<boolean> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if ((await this.repository.addInvites([fresh])) > 0) {
-        return fresh;
+        return true;
       }
       const ringing = await this.repository.findRingingInvite(fresh.callId, fresh.inviteeId, nowIso);
       if (ringing) {
-        return ringing;
+        await this.repository.settleInvite(ringing.id, 'cancelled');
+      } else {
+        await this.expireRingingInvites();
       }
-      await this.expireRingingInvites();
     }
-    return null;
+    return false;
   }
 
   private async invitableRoom(inviterId: string, inviteeId: string, userIds: string[]): Promise<RoomRecord | null> {
