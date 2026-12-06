@@ -583,7 +583,6 @@ export class GroupCallService {
     if (!call) {
       return;
     }
-    emitToUser(this.io, userId).emit('group-call:room-status', { roomId, call: null });
     await this.queue.run(call.id, async () => {
       const invite = await this.repository.findRingingInvite(call.id, userId, this.nowIso());
       if (invite && (await this.repository.settleInvite(invite.id, 'cancelled'))) {
@@ -593,6 +592,7 @@ export class GroupCallService {
       if (participant) {
         await this.removeParticipant(call, participant, 'removed');
       }
+      emitToUser(this.io, userId).emit('group-call:room-status', { roomId, call: null });
     });
   }
 
