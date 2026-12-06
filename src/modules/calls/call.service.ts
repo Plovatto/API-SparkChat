@@ -28,7 +28,6 @@ import {
   RING_TIMEOUT_MS,
   TURN_TTL_SECONDS,
   UNLOAD_LEAVE_GRACE_DIRECT_MS,
-  UNLOAD_LEAVE_GRACE_RINGING_MS,
   type CallDegrade,
   type CallEndReason,
   type CallKind,
@@ -137,7 +136,7 @@ export class CallService {
   private readonly beats = new Map<string, Partial<Record<CallRole, number>>>();
   private readonly mediaStates = new Map<string, Partial<Record<CallRole, CallMediaState>>>();
   private readonly connectedAt = new Map<string, number>();
-  private readonly pendingTransfers = new Map<string, { role: CallRole; socketId: string; startedAt: number; envelope: string }>();
+  private readonly pendingTransfers = new Map<string, { role: CallRole; socketId: string; startedAt: number; envelope: string; delivered: boolean }>();
   private readonly ringingInvites = new Map<string, IncomingCallPayload>();
   private readonly signalQueue = new SignalQueue();
   private readonly socketDevices = new Map<string, string>();
@@ -480,22 +479,19 @@ export class CallService {
       return;
     }
     const bound = await this.boundOpenCall(actor, callId);
+    if (bound?.role === 'caller' && bound.call.state === 'ringing') {
+      await this.hangup(actor, callId);
+      return;
+    }
     if (bound) {
-      const graceMs = bound.call.state === 'ringing' ? UNLOAD_LEAVE_GRACE_RINGING_MS : UNLOAD_LEAVE_GRACE_DIRECT_MS;
-      this.unloadTimers.set(credentialKey({ callId, role: bound.role }), graceMs, () => this.leaveAfterUnload(actor, callId));
+      this.unloadTimers.set(credentialKey({ callId, role: bound.role }), UNLOAD_LEAVE_GRACE_DIRECT_MS, () => this.leaveAfterUnload(actor, callId));
     }
   }
 
   private async leaveAfterUnload(actor: CallActor, callId: string): Promise<void> {
-    const bound = await this.boundOpenCall(actor, callId);
-    if (bound && !this.deviceReturned(bound.call, bound.role, actor.socketId)) {
+    if (await this.boundOpenCall(actor, callId)) {
       await this.hangup(actor, callId);
     }
-  }
-
-  private deviceReturned(call: CallRecord, role: CallRole, closedSocketId: string): boolean {
-    const device = this.boundDevices.get(call.id)?.[role];
-    return device !== undefined && [...this.socketDevices].some(([socketId, socketDevice]) => socketDevice === device && socketId !== closedSocketId && this.isSocketConnected(socketId));
   }
 
   private async boundOpenCall(actor: CallActor, callId: string): Promise<{ call: CallRecord; role: CallRole } | null> {
@@ -542,7 +538,7 @@ export class CallService {
       throw AppError.of('call.rateLimited');
     }
     this.clearPendingTransfer(call.id);
-    this.pendingTransfers.set(call.id, { role, socketId: actor.socketId, startedAt: this.now(), envelope: input.envelope });
+    this.pendingTransfers.set(call.id, { role, socketId: actor.socketId, startedAt: this.now(), envelope: input.envelope, delivered: peerConnected });
     if (peerConnected) {
       this.io.to(peerSocket).emit('call:peer-transfer', { callId: call.id, from: actor.userId, envelope: input.envelope });
     }
@@ -827,6 +823,16 @@ export class CallService {
     for (const queued of this.signalQueue.take(call.id, role, this.now())) {
       this.io.to(socketId).emit('call:signal', queued);
     }
+    this.deliverPendingTransfer(call, role, socketId);
+  }
+
+  private deliverPendingTransfer(call: CallRecord, role: CallRole, socketId: string): void {
+    const pending = this.pendingTransfers.get(call.id);
+    if (!pending || pending.delivered || pending.role === role || !this.isSocketConnected(socketId)) {
+      return;
+    }
+    pending.delivered = true;
+    this.io.to(socketId).emit('call:peer-transfer', { callId: call.id, from: roleUserId(call, pending.role), envelope: pending.envelope });
   }
 
   async sync(actor: CallActor, currentCallId?: string | null): Promise<void> {
