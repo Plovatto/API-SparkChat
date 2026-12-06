@@ -33,8 +33,9 @@ import {
   type SfuTrackKind,
   type SfuTrackRecord,
 } from './group-call.types.js';
-import type { LeaseCoverage, SfuUsageSource } from './sfu-lease.js';
+import { SFU_CLOSE_GRACE_MS, type LeaseCoverage, type SfuUsageSource } from './sfu-lease.js';
 
+const UNIX_EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 const LIVE_PARTICIPANT_INDEX = 'group_call_participants.user_id';
 const LIVE_ROOM_INDEX = 'group_calls.room_id';
 
@@ -427,10 +428,13 @@ export class GroupCallRepository implements SfuUsageSource {
   async sfuSecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number> {
     const fromMs = Date.parse(fromIso);
     const toMs = Date.parse(toIso);
-    const { createdAt, closedAt } = groupCallSfuSessions;
+    const { createdAt, closedAt, closeRequestedAt } = groupCallSfuSessions;
+    const leftAtMs = elapsedMsSql(sql`${UNIX_EPOCH_ISO}`, groupCallParticipants.leftAt);
+    const endedAt = sql`MIN(COALESCE(${closedAt}, ${toMs}), COALESCE(${closeRequestedAt} + ${SFU_CLOSE_GRACE_MS}, ${toMs}), COALESCE(${leftAtMs} + ${SFU_CLOSE_GRACE_MS}, ${toMs}), ${toMs})`;
     const [row] = await this.db
-      .select({ totalMs: sql<number>`COALESCE(SUM(MIN(COALESCE(${closedAt}, ${toMs}), ${toMs}) - MAX(${createdAt}, ${fromMs})), 0)` })
+      .select({ totalMs: sql<number>`COALESCE(SUM(MAX(0, ${endedAt} - MAX(${createdAt}, ${fromMs}))), 0)` })
       .from(groupCallSfuSessions)
+      .leftJoin(groupCallParticipants, eq(groupCallParticipants.id, groupCallSfuSessions.participantId))
       .where(
         and(
           eq(groupCallSfuSessions.userId, userId),

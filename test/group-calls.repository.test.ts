@@ -17,6 +17,7 @@ import {
   type NewInvite,
   type NewParticipant,
 } from '@/modules/group-calls/group-call.types.js';
+import { SFU_CLOSE_GRACE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { createTestDb } from './support/create-test-db.js';
 
 const NOW = Date.UTC(2026, 5, 15, 12, 0, 0);
@@ -758,6 +759,23 @@ describe('usage', () => {
 
     expect(await repo.sfuSecondsForUser('a', iso(NOW - HOUR_MS), NOW_ISO)).toBe(30 * 60 + 60);
     expect(await repo.sfuSecondsForUser('a', monthStart, NOW_ISO)).toBe(3600 + 3600 + 60);
+  });
+
+  it('stops counting a session whose close was never confirmed once the close grace has passed', async () => {
+    await addSession('stuck', 'a', NOW, { closeRequestedAt: NOW + HOUR_MS });
+    const graceSeconds = SFU_CLOSE_GRACE_MS / 1000;
+
+    expect(await repo.sfuSecondsForUser('a', monthStart, iso(NOW + HOUR_MS + 60_000))).toBe(3600 + 60);
+    expect(await repo.sfuSecondsForUser('a', monthStart, iso(NOW + 48 * HOUR_MS))).toBe(3600 + graceSeconds);
+    expect(await repo.sfuSecondsForUser('a', iso(NOW + 2 * HOUR_MS), iso(NOW + 48 * HOUR_MS))).toBe(0);
+  });
+
+  it('stops counting the open session of a participant who left once the close grace has passed', async () => {
+    await startCall('g', 'a');
+    await addSession('s1', 'a', NOW);
+    await repo.leave('p-a', 'connection-lost', iso(NOW + HOUR_MS));
+
+    expect(await repo.sfuSecondsForUser('a', monthStart, iso(NOW + 48 * HOUR_MS))).toBe(3600 + SFU_CLOSE_GRACE_MS / 1000);
   });
 
   it.each([
