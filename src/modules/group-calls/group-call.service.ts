@@ -29,7 +29,7 @@ import {
   type TurnProvider,
 } from '../calls/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
-import { ASSISTANT_USER_ID } from '../users/index.js';
+import { ASSISTANT_USER_ID, type UserService } from '../users/index.js';
 import type {
   GroupCallIceServersPayload,
   GroupCallIncomingPayload,
@@ -38,6 +38,8 @@ import type {
   GroupCallLeftReason,
   GroupCallMediaState,
   GroupCallReadyTopology,
+  GroupCallRoomCall,
+  GroupCallRoomCallEntry,
   GroupCallSources,
   GroupCallStatePayload,
 } from './group-call.events.js';
@@ -121,6 +123,7 @@ export class GroupCallService {
   private readonly relayedKeys = new GroupKeyStore();
   private readonly sfuSince = new Map<string, number>();
   private readonly incoming = new Map<string, GroupCallIncomingPayload>();
+  private readonly announcedRosters = new Map<string, string>();
   private maintaining = false;
   private publishedAvailability: { available: boolean; atMs: number } | null = null;
   private refreshingAvailability: Promise<boolean> | null = null;
@@ -132,6 +135,7 @@ export class GroupCallService {
     private readonly io: AppServer,
     private readonly repository: GroupCallRepository,
     private readonly roomService: RoomService,
+    private readonly userService: UserService,
     private readonly callService: CallService,
     private readonly budget: CallBudget,
     private readonly media: GroupCallMediaControl | null,
@@ -558,6 +562,19 @@ export class GroupCallService {
     });
   }
 
+  async roomCalls(userId: string): Promise<GroupCallRoomCallEntry[]> {
+    if (!this.isEnabled()) {
+      return [];
+    }
+    const rooms = await this.roomService.getVisibleRoomsForUser(userId);
+    const calls = await this.repository.findLiveRoomCalls(rooms.map((room) => room.id));
+    const rosters = await this.repository.activeParticipantsByCall(calls.map((call) => call.id));
+    return calls.flatMap((call) => {
+      const participants = rosters.get(call.id) ?? [];
+      return call.roomId !== null && participants.length > 0 ? [{ roomId: call.roomId, ...roomCallOf(call, participants) }] : [];
+    });
+  }
+
   async onRoomMemberRemoved(roomId: string, userId: string): Promise<void> {
     if (!this.isEnabled()) {
       return;
@@ -575,6 +592,7 @@ export class GroupCallService {
       if (participant) {
         await this.removeParticipant(call, participant, 'removed');
       }
+      emitToUser(this.io, userId).emit('group-call:room-status', { roomId, call: null });
     });
   }
 
@@ -1189,6 +1207,10 @@ export class GroupCallService {
     for (const invite of invites) {
       this.endRing(callId, invite.inviteeId, 'cancelled');
     }
+    this.announcedRosters.delete(callId);
+    if (ended.origin === 'room' && ended.roomId !== null) {
+      await this.announceRoomStatus(ended.roomId, null);
+    }
     this.budget.invalidate();
   }
 
@@ -1248,6 +1270,33 @@ export class GroupCallService {
     for (const participant of participants) {
       emitToUser(this.io, participant.userId).emit('group-call:state', payload);
     }
+    await this.announceRosterChange(call, participants);
+  }
+
+  private async announceRosterChange(call: GroupCallRecord, participants: GroupParticipantRecord[]): Promise<void> {
+    if (call.origin !== 'room' || call.roomId === null) {
+      return;
+    }
+    const roster = userIdsOf(participants).join(',');
+    if (this.announcedRosters.get(call.id) === roster) {
+      return;
+    }
+    if (await this.announceRoomStatus(call.roomId, roomCallOf(call, participants))) {
+      this.announcedRosters.set(call.id, roster);
+    }
+  }
+
+  private async announceRoomStatus(roomId: string, status: GroupCallRoomCall | null): Promise<boolean> {
+    try {
+      const room = await this.roomService.getRoomById(roomId);
+      for (const memberId of room?.participants ?? []) {
+        emitToUser(this.io, memberId).emit('group-call:room-status', { roomId, call: status });
+      }
+      return room !== null;
+    } catch (err) {
+      logger.error({ err, roomId }, 'Failed to announce the room call status');
+      return false;
+    }
   }
 
   private announceSources(callId: string): void {
@@ -1261,6 +1310,7 @@ export class GroupCallService {
   private async statePayload(call: GroupCallRecord, participants: GroupParticipantRecord[]): Promise<GroupCallStatePayload> {
     const { level } = await this.budget.snapshot();
     const sources = sourcesByUser(await this.repository.openSources(call.id));
+    const profiles = await this.profilesOf(participants);
     return {
       callId: call.id,
       origin: call.origin,
@@ -1273,8 +1323,11 @@ export class GroupCallService {
       participants: participants.map((participant) => {
         const media = this.mediaStates.get(participant.id);
         const published = sources.get(participant.userId);
+        const profile = profiles.get(participant.userId);
         return {
           userId: participant.userId,
+          nickname: profile?.nickname ?? '',
+          avatar: profile?.avatar ?? 0,
           joinedAt: participant.joinedAt,
           live: this.isConnected(this.bindings.get(participant.id)),
           ...(media ? { media: { ...media } } : {}),
@@ -1282,6 +1335,25 @@ export class GroupCallService {
         };
       }),
     };
+  }
+
+  private async profilesOf(participants: GroupParticipantRecord[]): Promise<Map<string, { nickname: string; avatar: number }>> {
+    const profiles = new Map<string, { nickname: string; avatar: number }>();
+    const missing: string[] = [];
+    for (const { userId } of participants) {
+      const cached = this.userService.getCachedProfile(userId);
+      if (cached) {
+        profiles.set(userId, cached);
+      } else {
+        missing.push(userId);
+      }
+    }
+    if (missing.length > 0) {
+      for (const [userId, user] of await this.userService.getUsersByIds(missing)) {
+        profiles.set(userId, user);
+      }
+    }
+    return profiles;
   }
 
   private async requireActiveCall(callId: string): Promise<GroupCallRecord> {
@@ -1630,6 +1702,10 @@ function upgradeMembers(participants: HandOverParticipant[]): UpgradeMember[] {
     }
     return { participant: { id: randomUUID(), userId, deviceToken: device, authSessionId }, socketId };
   });
+}
+
+function roomCallOf(call: GroupCallRecord, participants: GroupParticipantRecord[]): GroupCallRoomCall {
+  return { callId: call.id, kind: call.kind, participants: userIdsOf(participants), startedAt: call.createdAt };
 }
 
 function ringKey(callId: string, userId: string): string {

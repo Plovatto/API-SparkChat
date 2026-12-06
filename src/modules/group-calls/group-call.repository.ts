@@ -260,6 +260,33 @@ export class GroupCallRepository implements SfuUsageSource {
     return rows.map(toParticipantRecord);
   }
 
+  async findLiveRoomCalls(roomIds: string[]): Promise<GroupCallRecord[]> {
+    if (roomIds.length === 0) {
+      return [];
+    }
+    const rows = await this.db
+      .select()
+      .from(groupCalls)
+      .where(and(inArray(groupCalls.roomId, roomIds), eq(groupCalls.origin, 'room'), eq(groupCalls.state, 'active')));
+    return rows.map(toCallRecord);
+  }
+
+  async activeParticipantsByCall(callIds: string[]): Promise<Map<string, GroupParticipantRecord[]>> {
+    const byCall = new Map<string, GroupParticipantRecord[]>();
+    if (callIds.length === 0) {
+      return byCall;
+    }
+    const rows = await this.db
+      .select()
+      .from(groupCallParticipants)
+      .where(and(inArray(groupCallParticipants.callId, callIds), isNull(groupCallParticipants.leftAt)))
+      .orderBy(asc(groupCallParticipants.joinedAt), asc(groupCallParticipants.id));
+    for (const row of rows) {
+      byCall.set(row.callId, [...(byCall.get(row.callId) ?? []), toParticipantRecord(row)]);
+    }
+    return byCall;
+  }
+
   async findLive(): Promise<GroupCallRecord[]> {
     const rows = await this.db.select().from(groupCalls).where(ne(groupCalls.state, 'ended'));
     return rows.map(toCallRecord);

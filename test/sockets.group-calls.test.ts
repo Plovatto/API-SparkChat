@@ -69,6 +69,10 @@ describe('group call lifecycle', () => {
     expect(ids(state)).toEqual([alice.id, bob.id]);
     expect(state).toMatchObject({ callId, origin: 'room', roomId, kind: 'video', topology: 'direct', degrade: 'none' });
     expect(state?.participants.every((participant) => participant.live)).toBe(true);
+    expect(state?.participants.map((participant) => [participant.userId, participant.nickname, participant.avatar])).toEqual([
+      [alice.id, 'Alice', 0],
+      [bob.id, 'Bobby', 0],
+    ]);
     expect(carolRingEnded).toHaveLength(0);
   });
 

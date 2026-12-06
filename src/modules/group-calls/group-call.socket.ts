@@ -67,6 +67,12 @@ const invitePayloadSchema = z.object({
 const originSchema = z.enum(['room', 'private']);
 const topologySchema = z.enum(['direct', 'sfu', 'to-direct']);
 const degradeSchema = z.enum(['none', 'video-low']);
+const roomCallSchema = z.object({
+  callId: callIdSchema,
+  kind: kindSchema,
+  participants: z.array(z.string()).openapi({ description: 'Ids de quem está na chamada agora, na ordem em que entraram' }),
+  startedAt: z.string(),
+});
 const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-restart', 'quota-exhausted', 'cancelled']);
 const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
 const sourceIdSchema = z.string().openapi({ description: 'Opaque id of a track this participant publishes on the SFU' });
@@ -96,6 +102,7 @@ registerClientEvents('group-calls', {
   'group-call:invite': invitePayloadSchema,
   'group-call:candidates': callIdPayloadSchema,
   'group-call:availability': null,
+  'group-call:room-calls': null,
 });
 
 registerServerEvents(
@@ -114,6 +121,8 @@ registerServerEvents(
     'group-call:invite-update',
     'group-call:upgraded',
     'group-call:availability',
+    'group-call:room-status',
+    'group-call:room-calls-result',
   ],
   {
     'group-call:incoming': z.object({
@@ -138,6 +147,8 @@ registerServerEvents(
         participants: z.array(
           z.object({
             userId: z.string(),
+            nickname: z.string().openapi({ description: 'Apelido do participante; vazio se a conta não for encontrada' }),
+            avatar: z.number().int().openapi({ description: 'Índice do avatar padrão do participante; 0 se a conta não for encontrada' }),
             joinedAt: z.string(),
             live: z.boolean().openapi({ description: 'true enquanto o aparelho vinculado a esta participação segue conectado' }),
             media: groupMediaStateSchema
@@ -172,6 +183,18 @@ registerServerEvents(
         description:
           'true quando uma chamada em grupo nova pode começar agora. Resposta a group-call:availability e enviado de novo a todos os sockets autenticados quando muda. false com as chamadas em grupo desligadas',
       }),
+    }),
+    'group-call:room-status': z.object({
+      roomId: z.string(),
+      call: roomCallSchema.nullable().openapi({
+        description:
+          'A chamada ao vivo da sala, ou null quando a sala não tem chamada. Enviado a todos os membros da sala quando uma chamada da sala começa, quando muda quem está nela e quando termina; nunca para chamadas particulares e nunca com as chamadas em grupo desligadas',
+      }),
+    }),
+    'group-call:room-calls-result': z.object({
+      calls: z
+        .array(roomCallSchema.extend({ roomId: z.string() }))
+        .openapi({ description: 'Chamadas ao vivo das salas de quem pediu; vazio quando não há nenhuma ou com as chamadas em grupo desligadas' }),
     }),
   },
 );
@@ -255,6 +278,16 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
     handle('group-call:availability', async () => {
       socket.emit('group-call:availability', { available: await groupCallService.availability() });
     });
+  });
+
+  socket.on('group-call:room-calls', () => {
+    handle(
+      'group-call:room-calls',
+      async (actor) => {
+        socket.emit('group-call:room-calls-result', { calls: await groupCallService.roomCalls(actor.userId) });
+      },
+      { barrier: false },
+    );
   });
 
   socket.on('group-call:ice-servers', (payload) => {

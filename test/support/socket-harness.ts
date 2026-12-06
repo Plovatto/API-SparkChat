@@ -125,6 +125,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     io,
     groupCallRepository,
     services.roomService,
+    services.userService,
     callService,
     callBudget,
     groupMedia,

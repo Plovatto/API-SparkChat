@@ -15,7 +15,7 @@ afterEach(() => {
 function restarted(h: Harness, options: { enabled: boolean; turn?: TurnProvider }) {
   const now = () => clock.now;
   const media = new GroupCallMedia(h.groupCallRepository, h.groupSfu, new SfuLeases(h.realtimeQuota, h.callBudget, h.groupCallRepository, now), h.callBudget, { now });
-  const service = new GroupCallService(h.io, h.groupCallRepository, h.roomService, h.callService, h.callBudget, media, new CallRateLimiter(now), options.turn ?? null, {
+  const service = new GroupCallService(h.io, h.groupCallRepository, h.roomService, h.userService, h.callService, h.callBudget, media, new CallRateLimiter(now), options.turn ?? null, {
     enabled: options.enabled,
     now,
   });
