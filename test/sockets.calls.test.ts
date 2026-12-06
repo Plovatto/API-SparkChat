@@ -4,7 +4,7 @@ import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
 import type { ScheduleTimer } from '@/lib/keyed-timers.js';
-import { CallBudget, CallRateLimiter, CallService, UNLOAD_LEAVE_GRACE_DIRECT_MS, type GroupCallBridge } from '@/modules/calls/index.js';
+import { CallBudget, CallRateLimiter, CallService, UNLOAD_LEAVE_GRACE_DIRECT_MS, UNLOAD_LEAVE_GRACE_RINGING_MS, type GroupCallBridge } from '@/modules/calls/index.js';
 import { RETIRED_CREDENTIAL_GRACE_MS } from '@/modules/calls/turn-credential-store.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import type { SocketConnectionLimits } from '@/sockets/connection-limits.js';
@@ -1497,9 +1497,71 @@ describe('same tab on a new socket', () => {
     switched.emit('call:sync', { callId, device: TAB_B });
     expect((await flushed).envelope).toBe('lost-offer');
   });
+
+  async function reloadBoth() {
+    const ctx = await liveCall();
+    const { h, alice, bob, aliceClient, bobClient } = ctx;
+    aliceClient.disconnect();
+    bobClient.disconnect();
+    await settle();
+    const [aliceTab, bobTab] = [await h.connectAs(alice), await h.connectAs(bob)];
+    const states = [waitForEvent<{ transferable: boolean; resumable?: boolean }>(aliceTab, 'call:state'), waitForEvent<{ transferable: boolean; resumable?: boolean }>(bobTab, 'call:state')];
+    aliceTab.emit('call:sync', { callId: null, device: TAB_A });
+    bobTab.emit('call:sync', { callId: null, device: TAB_B });
+    return { ...ctx, aliceTab, bobTab, states: await Promise.all(states) };
+  }
+
+  it('marks the call resumable for both tabs when both reload at once', async () => {
+    const { callId, states } = await reloadBoth();
+    for (const state of states) {
+      expect(state).toMatchObject({ callId, transferable: false, resumable: true });
+    }
+  });
+
+  it('resumes the call when both tabs reload at once by crossing their transfers', async () => {
+    const { h, alice, bob, room, callId, aliceTab, bobTab } = await reloadBoth();
+    const aliceErrors = collectEvents(aliceTab, 'error');
+    const toAlice = waitForEvent<{ callId: string; from: string; envelope: string }>(aliceTab, 'call:peer-transfer');
+    const toBob = waitForEvent<{ callId: string; from: string; envelope: string }>(bobTab, 'call:peer-transfer');
+    aliceTab.emit('call:transfer', { callId, envelope: 'alice-resume', device: TAB_A });
+    await settle();
+    bobTab.emit('call:transfer', { callId, envelope: 'bob-resume', device: TAB_B });
+    expect(await toAlice).toEqual({ callId, from: bob.user.id, envelope: 'bob-resume' });
+    expect(await toBob).toEqual({ callId, from: alice.user.id, envelope: 'alice-resume' });
+    expect(aliceErrors).toEqual([]);
+
+    const atBob = waitForEvent<{ envelope: string }>(bobTab, 'call:signal');
+    aliceTab.emit('call:signal', { callId, to: bob.user.id, envelope: 'offer-after-reload' });
+    expect((await atBob).envelope).toBe('offer-after-reload');
+    const atAlice = waitForEvent<{ envelope: string }>(aliceTab, 'call:signal');
+    bobTab.emit('call:signal', { callId, to: alice.user.id, envelope: 'answer-after-reload' });
+    expect((await atAlice).envelope).toBe('answer-after-reload');
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+    expect(await systemEventTypes(h, room.id)).toEqual([]);
+  });
+
+  it('fails a resume that waits for a peer tab that never comes back', async () => {
+    const { h, callId, aliceTab } = await reloadBoth();
+    const failed = waitForEvent<{ callId: string }>(aliceTab, 'call:transfer-failed');
+    aliceTab.emit('call:transfer', { callId, envelope: 'alice-resume', device: TAB_A });
+    await settle();
+    clock.now += 15_000;
+    await h.callService.runMaintenance();
+    expect(await failed).toEqual({ callId });
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+  });
+
+  it('refuses a transfer from another tab while the peer tab is away', async () => {
+    const { h, alice, callId } = await reloadBoth();
+    const other = await h.connectAs(alice);
+    const refused = expectError(other, 'call:transfer');
+    other.emit('call:transfer', { callId, envelope: 'e', device: 'tab-other-0123456789abcdef' });
+    expect((await refused).code).toBe('call.invalidState');
+  });
 });
 
 describe('closing the tab during a call', () => {
+  const TAB_A = 'tab-alice-0123456789abcdef';
   const TAB_B = 'tab-bobby-0123456789abcdef';
 
   async function liveCall() {
@@ -1550,15 +1612,45 @@ describe('closing the tab during a call', () => {
     expect((await callRow(h, callId)).state).not.toBe('ended');
   });
 
-  it('cancels a ringing call at once when the caller tab closes', async () => {
+  async function ringingFrom(device: string) {
     const timers = new ManualTimers();
-    const { h, room, aliceClient, bobClient } = await setup({ schedule: timers.schedule });
-    const callId = await ring(h, aliceClient, [bobClient], room.id);
-    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
-    aliceClient.emit('call:unload', { callId });
+    const ctx = await setup({ schedule: timers.schedule });
+    const callId = newCallId();
+    const incoming = waitForEvent(ctx.bobClient, 'call:incoming');
+    ctx.aliceClient.emit('call:start', { callId, roomId: ctx.room.id, kind: 'voice', envelope: ENVELOPE, device });
+    await incoming;
+    return { ...ctx, callId, timers };
+  }
 
+  it('cancels a ringing call shortly after the caller tab closed for good', async () => {
+    const { callId, aliceClient, bobClient, timers } = await ringingFrom(TAB_A);
+    aliceClient.emit('call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_RINGING_MS]);
+    aliceClient.disconnect();
+    await settle();
+
+    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
+    await timers.runAll();
     expect(await ended).toMatchObject({ callId, reason: 'cancelled' });
-    expect(timers.pendingDelays()).toEqual([]);
+  });
+
+  it('keeps ringing when the caller tab reloads within the ringing grace', async () => {
+    const { h, alice, callId, aliceClient, bobClient, timers } = await ringingFrom(TAB_A);
+    aliceClient.emit('call:unload', { callId });
+    await settle();
+    aliceClient.disconnect();
+    await settle();
+    const reloaded = await h.connectAs(alice);
+    const state = waitForEvent(reloaded, 'call:state');
+    reloaded.emit('call:sync', { callId: null, device: TAB_A });
+    await state;
+
+    const ended = collectEvents(bobClient, 'call:ended');
+    await timers.runAll();
+    await settle();
+    expect(ended).toHaveLength(0);
+    expect((await callRow(h, callId)).state).toBe('ringing');
   });
 
   it('drops a pending unload when the same tab keeps sending heartbeats', async () => {

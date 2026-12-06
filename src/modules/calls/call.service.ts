@@ -28,6 +28,7 @@ import {
   RING_TIMEOUT_MS,
   TURN_TTL_SECONDS,
   UNLOAD_LEAVE_GRACE_DIRECT_MS,
+  UNLOAD_LEAVE_GRACE_RINGING_MS,
   type CallDegrade,
   type CallEndReason,
   type CallKind,
@@ -136,7 +137,7 @@ export class CallService {
   private readonly beats = new Map<string, Partial<Record<CallRole, number>>>();
   private readonly mediaStates = new Map<string, Partial<Record<CallRole, CallMediaState>>>();
   private readonly connectedAt = new Map<string, number>();
-  private readonly pendingTransfers = new Map<string, { role: CallRole; socketId: string; startedAt: number }>();
+  private readonly pendingTransfers = new Map<string, { role: CallRole; socketId: string; startedAt: number; envelope: string }>();
   private readonly ringingInvites = new Map<string, IncomingCallPayload>();
   private readonly signalQueue = new SignalQueue();
   private readonly socketDevices = new Map<string, string>();
@@ -479,19 +480,22 @@ export class CallService {
       return;
     }
     const bound = await this.boundOpenCall(actor, callId);
-    if (bound?.role === 'caller' && bound.call.state === 'ringing') {
-      await this.hangup(actor, callId);
-      return;
-    }
     if (bound) {
-      this.unloadTimers.set(credentialKey({ callId, role: bound.role }), UNLOAD_LEAVE_GRACE_DIRECT_MS, () => this.leaveAfterUnload(actor, callId));
+      const graceMs = bound.call.state === 'ringing' ? UNLOAD_LEAVE_GRACE_RINGING_MS : UNLOAD_LEAVE_GRACE_DIRECT_MS;
+      this.unloadTimers.set(credentialKey({ callId, role: bound.role }), graceMs, () => this.leaveAfterUnload(actor, callId));
     }
   }
 
   private async leaveAfterUnload(actor: CallActor, callId: string): Promise<void> {
-    if (await this.boundOpenCall(actor, callId)) {
+    const bound = await this.boundOpenCall(actor, callId);
+    if (bound && !this.deviceReturned(bound.call, bound.role, actor.socketId)) {
       await this.hangup(actor, callId);
     }
+  }
+
+  private deviceReturned(call: CallRecord, role: CallRole, closedSocketId: string): boolean {
+    const device = this.boundDevices.get(call.id)?.[role];
+    return device !== undefined && [...this.socketDevices].some(([socketId, socketDevice]) => socketDevice === device && socketId !== closedSocketId && this.isSocketConnected(socketId));
   }
 
   private async boundOpenCall(actor: CallActor, callId: string): Promise<{ call: CallRecord; role: CallRole } | null> {
@@ -517,11 +521,20 @@ export class CallService {
     }
     const peerRole = peerRoleOf(role);
     const peerSocket = this.boundSocket(call, peerRole);
-    if (!this.isSocketConnected(peerSocket)) {
+    const peerConnected = this.isSocketConnected(peerSocket);
+    if (!peerConnected && !this.isResumingTogether(call, role, actor.socketId)) {
       throw AppError.of('call.invalidState');
     }
     this.expirePendingTransfers();
     const pending = this.pendingTransfers.get(call.id);
+    if (!peerConnected && pending?.role === peerRole && isUserSocket(this.io, pending.socketId, roleUserId(call, peerRole))) {
+      this.clearPendingTransfer(call.id);
+      await this.moveRole(call, role, actor.socketId);
+      await this.moveRole(call, peerRole, pending.socketId);
+      this.io.to(actor.socketId).emit('call:peer-transfer', { callId: call.id, from: roleUserId(call, peerRole), envelope: pending.envelope });
+      this.io.to(pending.socketId).emit('call:peer-transfer', { callId: call.id, from: actor.userId, envelope: input.envelope });
+      return;
+    }
     if (pending && this.io.sockets.sockets.has(pending.socketId)) {
       throw AppError.of('call.invalidState');
     }
@@ -529,8 +542,10 @@ export class CallService {
       throw AppError.of('call.rateLimited');
     }
     this.clearPendingTransfer(call.id);
-    this.pendingTransfers.set(call.id, { role, socketId: actor.socketId, startedAt: this.now() });
-    this.io.to(peerSocket).emit('call:peer-transfer', { callId: call.id, from: actor.userId, envelope: input.envelope });
+    this.pendingTransfers.set(call.id, { role, socketId: actor.socketId, startedAt: this.now(), envelope: input.envelope });
+    if (peerConnected) {
+      this.io.to(peerSocket).emit('call:peer-transfer', { callId: call.id, from: actor.userId, envelope: input.envelope });
+    }
   }
 
   private expirePendingTransfers(): void {
@@ -568,16 +583,20 @@ export class CallService {
       throw AppError.of('call.invalidState');
     }
     this.clearPendingTransfer(call.id);
-    const previous = this.boundSocket(call, movingRole);
-    this.forgetMedia(call.id, movingRole);
-    this.signalQueue.drop(call.id, movingRole);
-    await this.takeOver(call, movingRole, pending.socketId);
-    if (previous !== undefined && previous !== pending.socketId) {
+    await this.moveRole(call, movingRole, pending.socketId);
+    this.io.to(pending.socketId).emit('call:transfer-accepted', { callId: call.id, envelope: input.envelope });
+  }
+
+  private async moveRole(call: CallRecord, role: CallRole, socketId: string): Promise<void> {
+    const previous = this.boundSocket(call, role);
+    this.forgetMedia(call.id, role);
+    this.signalQueue.drop(call.id, role);
+    await this.takeOver(call, role, socketId);
+    if (previous !== undefined && previous !== socketId) {
       this.io.to(previous).emit('call:transferred', { callId: call.id });
     }
-    this.io.to(pending.socketId).emit('call:transfer-accepted', { callId: call.id, envelope: input.envelope });
-    this.credentials.forget({ callId: call.id, role: movingRole });
-    const oldUsernames = splitUsernames(turnUsernamesOf(call, movingRole));
+    this.credentials.forget({ callId: call.id, role });
+    const oldUsernames = splitUsernames(turnUsernamesOf(call, role));
     if (this.turnProvider && oldUsernames.length > 0) {
       void revokeUsernames(this.turnProvider, oldUsernames).catch(() => undefined);
     }
@@ -847,7 +866,7 @@ export class CallService {
       transferable: this.isTransferable(call, role, socketId ?? ''),
       peerLive: this.isPeerLive(call, role),
     };
-    if (socketId !== null && payload.transferable && !this.isBoundSocketConnected(call, role) && this.isSameDevice(call, role, socketId)) {
+    if (socketId !== null && ((payload.transferable && !this.isBoundSocketConnected(call, role) && this.isSameDevice(call, role, socketId)) || this.isResumingTogether(call, role, socketId))) {
       payload.resumable = true;
     }
     const media = this.mediaStates.get(call.id)?.[role];
@@ -1175,6 +1194,10 @@ export class CallService {
       return true;
     }
     return this.now() - this.lastBeatOf(call, peerRole) < PEER_RESUME_GRACE_MS;
+  }
+
+  private isResumingTogether(call: CallRecord, role: CallRole, socketId: string): boolean {
+    return isLiveState(call.state) && this.isSameDevice(call, role, socketId) && !this.isBoundSocketConnected(call, role) && !this.isBoundSocketConnected(call, peerRoleOf(role)) && this.isPeerLive(call, role);
   }
 
   private canTakeOver(call: CallRecord, role: CallRole, socketId: string): boolean {
