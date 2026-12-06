@@ -774,6 +774,7 @@ describe('usage', () => {
     await startCall('g', 'a');
     await addSession('s1', 'a', NOW);
     await repo.leave('p-a', 'connection-lost', iso(NOW + HOUR_MS));
+    await db.update(groupCallSfuSessions).set({ closeRequestedAt: null });
 
     expect(await repo.sfuSecondsForUser('a', monthStart, iso(NOW + 48 * HOUR_MS))).toBe(3600 + SFU_CLOSE_GRACE_MS / 1000);
   });
