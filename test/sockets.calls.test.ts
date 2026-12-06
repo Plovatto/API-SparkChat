@@ -1550,17 +1550,26 @@ describe('closing the tab during a call', () => {
     expect((await callRow(h, callId)).state).not.toBe('ended');
   });
 
-  it('cancels a ringing call when the caller tab closed and never came back', async () => {
+  it('cancels a ringing call at once when the caller tab closes', async () => {
     const timers = new ManualTimers();
     const { h, room, aliceClient, bobClient } = await setup({ schedule: timers.schedule });
     const callId = await ring(h, aliceClient, [bobClient], room.id);
+    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
     aliceClient.emit('call:unload', { callId });
+
+    expect(await ended).toMatchObject({ callId, reason: 'cancelled' });
+    expect(timers.pendingDelays()).toEqual([]);
+  });
+
+  it('drops a pending unload when the same tab keeps sending heartbeats', async () => {
+    const { callId, bobClient, timers } = await liveCall();
+    bobClient.emit('call:unload', { callId });
     await settle();
     expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
 
-    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
-    await timers.runAll();
-    expect(await ended).toMatchObject({ callId, reason: 'cancelled' });
+    bobClient.emit('call:heartbeat', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
   });
 
   it('silently ignores an unload from a socket that is not bound to the call or for an unknown call', async () => {

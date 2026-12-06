@@ -417,6 +417,7 @@ export class GroupCallService {
       }
       const nowMs = this.now();
       this.beats.set(participant.id, nowMs);
+      this.unloadTimers.cancel(participant.id);
       this.signalQueue.drop(call.id, participant.id);
       await this.repository.touchHeartbeat(participant.id, new Date(nowMs).toISOString());
       if (input.relayed !== undefined) {

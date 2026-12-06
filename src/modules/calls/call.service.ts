@@ -478,22 +478,26 @@ export class CallService {
     if (!this.enabled) {
       return;
     }
-    const role = await this.boundOpenRole(actor, callId);
-    if (role) {
-      this.unloadTimers.set(credentialKey({ callId, role }), UNLOAD_LEAVE_GRACE_DIRECT_MS, () => this.leaveAfterUnload(actor, callId));
+    const bound = await this.boundOpenCall(actor, callId);
+    if (bound?.role === 'caller' && bound.call.state === 'ringing') {
+      await this.hangup(actor, callId);
+      return;
+    }
+    if (bound) {
+      this.unloadTimers.set(credentialKey({ callId, role: bound.role }), UNLOAD_LEAVE_GRACE_DIRECT_MS, () => this.leaveAfterUnload(actor, callId));
     }
   }
 
   private async leaveAfterUnload(actor: CallActor, callId: string): Promise<void> {
-    if (await this.boundOpenRole(actor, callId)) {
+    if (await this.boundOpenCall(actor, callId)) {
       await this.hangup(actor, callId);
     }
   }
 
-  private async boundOpenRole(actor: CallActor, callId: string): Promise<CallRole | null> {
+  private async boundOpenCall(actor: CallActor, callId: string): Promise<{ call: CallRecord; role: CallRole } | null> {
     const call = await this.repository.findById(callId);
     const role = call && call.state !== 'ended' ? roleOf(call, actor.userId) : null;
-    return call && role && this.boundSocket(call, role) === actor.socketId ? role : null;
+    return call && role && this.boundSocket(call, role) === actor.socketId ? { call, role } : null;
   }
 
   async transfer(actor: CallActor, input: { callId: string; envelope: string }): Promise<void> {
@@ -660,6 +664,7 @@ export class CallService {
         return;
       }
       this.markBeat(call.id, role);
+      this.unloadTimers.cancel(credentialKey({ callId, role }));
       this.noteGroupCapable(call.id, role, actor.socketId, groups);
       this.signalQueue.drop(call.id, role);
       await this.rememberMedia(call, role, actor.socketId, media);

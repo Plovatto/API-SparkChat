@@ -781,6 +781,18 @@ describe('group call tab closed', () => {
     expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(carol.id);
   });
 
+  it('drops a pending unload when the same tab keeps sending heartbeats', async () => {
+    const timers = new ManualTimers();
+    const { bob, callId } = await directCall({ schedule: timers.schedule });
+    bob.client.emit('group-call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
+
+    bob.client.emit('group-call:heartbeat', { callId, device: bob.device });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
+  });
+
   it('keeps the participant when the same tab comes back within the grace', async () => {
     const timers = new ManualTimers();
     const { h, alice, bob, callId } = await directCall({ schedule: timers.schedule });
