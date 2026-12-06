@@ -24,6 +24,12 @@ export interface GroupCallSocketDeps {
 const startPayloadSchema = z.object({ callId: callIdSchema, roomId: z.string().trim().min(1), kind: kindSchema, device: deviceSchema });
 const joinPayloadSchema = z.object({ callId: callIdSchema, device: deviceSchema });
 const callIdPayloadSchema = z.object({ callId: callIdSchema });
+const leavePayloadSchema = callIdPayloadSchema.extend({
+  force: z.boolean().optional().openapi({
+    description:
+      'true ends the participation of this account from any of its signed-in sockets, even while another device holds it live (the "end" action of the other-device notice). Without it, only the bound socket, or any socket once the bound one is gone, may leave',
+  }),
+});
 const groupMediaStateSchema = mediaStateSchema
   .extend({
     screen: z.boolean().optional().openapi({
@@ -92,7 +98,7 @@ registerClientEvents('group-calls', {
   'group-call:start': startPayloadSchema,
   'group-call:join': joinPayloadSchema,
   'group-call:decline': callIdPayloadSchema,
-  'group-call:leave': callIdPayloadSchema,
+  'group-call:leave': leavePayloadSchema,
   'group-call:unload': callIdPayloadSchema.openapi({ description: 'Enviado pela aba que está na chamada ao fechar (pagehide), sem resposta. Vale só do socket vinculado à participação; os outros são ignorados em silêncio. Se o mesmo vínculo continuar depois do prazo (5 minutos na topologia direct, 30 segundos no SFU, escolhido quando o evento chega), o servidor tira o participante como um group-call:leave deste aparelho' }),
   'group-call:heartbeat': heartbeatPayloadSchema,
   'group-call:sync': syncPayloadSchema,
@@ -161,7 +167,11 @@ registerServerEvents(
         ),
         resumable: z.literal(true).optional().openapi({ description: 'Presente quando este aparelho retomou a participação que já era dele' }),
       })
-      .nullable(),
+      .nullable()
+      .openapi({
+        description:
+          'Sent to every signed-in socket of each participant whenever the call starts, someone joins, moves to another device or leaves, and in answer to group-call:sync. A socket that holds no participation and finds its own user among the participants without resumable is another device of that user: it may move the participation here with group-call:join or end it with group-call:leave and force. group-call:left and group-call:ended also reach every socket of the user',
+      }),
     'group-call:ended': z.object({ callId: callIdSchema, reason: endReasonSchema, endedAt: z.string() }),
     'group-call:left': z.object({ callId: callIdSchema, reason: leftReasonSchema }),
     'group-call:transferred': callIdPayloadSchema,
@@ -224,7 +234,10 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
   });
 
   socket.on('group-call:leave', (payload) => {
-    handle('group-call:leave', (actor) => groupCallService.leave(actor, callIdPayloadSchema.parse(payload).callId));
+    handle('group-call:leave', (actor) => {
+      const input = leavePayloadSchema.parse(payload);
+      return groupCallService.leave(actor, input.callId, input.force === true);
+    });
   });
 
   socket.on('group-call:unload', (payload) => {

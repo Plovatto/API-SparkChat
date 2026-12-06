@@ -370,15 +370,15 @@ export class GroupCallService {
     });
   }
 
-  async leave(actor: CallActor, callId: string): Promise<void> {
+  async leave(actor: CallActor, callId: string, force = false): Promise<void> {
     this.requireEnabled();
-    await this.queue.run(callId, () => this.leaveCall(actor, callId));
+    await this.queue.run(callId, () => this.leaveCall(actor, callId, force));
   }
 
-  private async leaveCall(actor: CallActor, callId: string): Promise<void> {
+  private async leaveCall(actor: CallActor, callId: string, force = false): Promise<void> {
     const call = await this.requireActiveCall(callId);
     const participant = await this.participantOf(call.id, actor.userId);
-    if (!participant || !this.mayActFor(participant, actor.socketId)) {
+    if (!participant || (!force && !this.mayActFor(participant, actor.socketId))) {
       throw AppError.of('groupCall.notParticipant');
     }
     await this.removeParticipant(call, participant, 'left');
