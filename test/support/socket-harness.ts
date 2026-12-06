@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Server } from 'socket.io';
 import { io as connectClient, type Socket as ClientSocket } from 'socket.io-client';
+import type { ScheduleTimer } from '@/lib/keyed-timers.js';
 import { getSodium } from '@/modules/ai/ai.crypto.js';
 import { buildAssistantIdentity } from '@/modules/ai/ai.identity.js';
 import { AiRouter } from '@/modules/ai/ai.provider.js';
@@ -45,6 +46,7 @@ export interface SocketHarnessOptions {
     now?: () => number;
     enabled?: boolean;
     measuredBytes?: () => number;
+    schedule?: ScheduleTimer;
     groups?: (db: Awaited<ReturnType<typeof buildRoomService>>['db']) => GroupCallBridge;
   };
   groups?: { enabled: boolean; withoutMedia?: boolean };
@@ -119,6 +121,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
       push: pushService,
       ...(options.calls?.enabled === undefined ? {} : { enabled: options.calls.enabled }),
       groups: groupBridge,
+      ...(options.calls?.schedule ? { schedule: options.calls.schedule } : {}),
     },
   );
   const groupCallService = new GroupCallService(
@@ -131,7 +134,7 @@ export async function startSocketHarness(options: SocketHarnessOptions = {}) {
     groupMedia,
     callRateLimiter,
     options.calls?.turnProvider ?? null,
-    { enabled: groupsEnabled, now: clock, push: pushService },
+    { enabled: groupsEnabled, now: clock, push: pushService, ...(options.calls?.schedule ? { schedule: options.calls.schedule } : {}) },
   );
   if (!options.calls?.groups) {
     groupBridge.onCallEnded = (call) => groupCallService.onCallEnded(call);

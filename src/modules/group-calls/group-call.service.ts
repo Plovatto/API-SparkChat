@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { logger } from '../../config/logger.js';
 import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
+import { KeyedTimers, type ScheduleTimer } from '../../lib/keyed-timers.js';
 import type { AppServer } from '../../sockets/events.js';
 import { emitToUser, isUserSocket, listSignedInSockets, userRoom } from '../../sockets/user-sockets.js';
 import {
@@ -16,6 +17,7 @@ import {
   STUN_ONLY_SERVERS,
   TurnCredentialStore,
   TURN_TTL_SECONDS,
+  UNLOAD_LEAVE_GRACE_DIRECT_MS,
   type CallActor,
   type CallBudget,
   type CallKind,
@@ -54,6 +56,7 @@ import {
   MAX_RINGING_ROOM_MEMBERS,
   MIGRATION_TIMEOUT_MS,
   SFU_TOPOLOGIES,
+  UNLOAD_LEAVE_GRACE_SFU_MS,
   type GroupCallEndReason,
   type GroupCallMediaControl,
   type GroupCallRecord,
@@ -108,6 +111,7 @@ export interface GroupCallServiceOptions {
   enabled: boolean;
   now?: () => number;
   push?: CallPushNotifier;
+  schedule?: ScheduleTimer;
 }
 
 export class GroupCallService {
@@ -130,6 +134,7 @@ export class GroupCallService {
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly push: CallPushNotifier | null;
+  private readonly unloadTimers: KeyedTimers;
 
   constructor(
     private readonly io: AppServer,
@@ -146,6 +151,7 @@ export class GroupCallService {
     this.now = options.now ?? Date.now;
     this.enabled = options.enabled;
     this.push = options.push ?? null;
+    this.unloadTimers = new KeyedTimers((err, key) => logger.error({ err, participantId: key }, 'Failed to leave a group call after its tab closed'), options.schedule);
     media?.onSourcesChanged((callId) => this.announceSources(callId));
     media?.useScreenClaims((callId, userId) => this.screenClaimedByOther(callId, userId));
   }
@@ -366,13 +372,38 @@ export class GroupCallService {
 
   async leave(actor: CallActor, callId: string): Promise<void> {
     this.requireEnabled();
+    await this.queue.run(callId, () => this.leaveCall(actor, callId));
+  }
+
+  private async leaveCall(actor: CallActor, callId: string): Promise<void> {
+    const call = await this.requireActiveCall(callId);
+    const participant = await this.participantOf(call.id, actor.userId);
+    if (!participant || !this.mayActFor(participant, actor.socketId)) {
+      throw AppError.of('groupCall.notParticipant');
+    }
+    await this.removeParticipant(call, participant, 'left');
+  }
+
+  async unload(actor: CallActor, callId: string): Promise<void> {
+    if (!this.isEnabled()) {
+      return;
+    }
     await this.queue.run(callId, async () => {
-      const call = await this.requireActiveCall(callId);
-      const participant = await this.participantOf(call.id, actor.userId);
-      if (!participant || !this.mayActFor(participant, actor.socketId)) {
-        throw AppError.of('groupCall.notParticipant');
+      const call = await this.repository.findById(callId);
+      const participant = call?.state === 'active' ? await this.participantOf(call.id, actor.userId) : null;
+      if (!call || !participant || this.bindings.get(participant.id) !== actor.socketId) {
+        return;
       }
-      await this.removeParticipant(call, participant, 'left');
+      const graceMs = SFU_TOPOLOGIES.has(call.topology) ? UNLOAD_LEAVE_GRACE_SFU_MS : UNLOAD_LEAVE_GRACE_DIRECT_MS;
+      this.unloadTimers.set(participant.id, graceMs, () => this.leaveAfterUnload(actor, callId, participant.id));
+    });
+  }
+
+  private async leaveAfterUnload(actor: CallActor, callId: string, participantId: string): Promise<void> {
+    await this.queue.run(callId, async () => {
+      if (this.bindings.get(participantId) === actor.socketId) {
+        await this.leaveCall(actor, callId);
+      }
     });
   }
 
@@ -386,6 +417,7 @@ export class GroupCallService {
       }
       const nowMs = this.now();
       this.beats.set(participant.id, nowMs);
+      this.unloadTimers.cancel(participant.id);
       this.signalQueue.drop(call.id, participant.id);
       await this.repository.touchHeartbeat(participant.id, new Date(nowMs).toISOString());
       if (input.relayed !== undefined) {
@@ -647,7 +679,10 @@ export class GroupCallService {
         });
     }, MAINTENANCE_INTERVAL_MS);
     timer.unref();
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      this.unloadTimers.clear();
+    };
   }
 
   async closeLeftovers(): Promise<{ pendingCloses: number }> {
@@ -1545,6 +1580,7 @@ export class GroupCallService {
   }
 
   private forgetParticipant(participantId: string): void {
+    this.unloadTimers.cancel(participantId);
     this.bindings.delete(participantId);
     this.superseded.delete(participantId);
     this.beats.delete(participantId);

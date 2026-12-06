@@ -25,6 +25,7 @@ export interface CallClientToServerEvents {
   'call:decline': (payload: { callId: string }) => void;
   'call:silence': (payload: { callId: string }, ack?: () => void) => void;
   'call:hangup': (payload: { callId: string }) => void;
+  'call:unload': (payload: { callId: string }) => void;
   'call:signal': (payload: { callId: string; to: string; envelope: string }) => void;
   'call:heartbeat': (payload: { callId: string; relayed?: boolean }) => void;
   'call:sync': (payload?: { callId?: string | null }) => void;

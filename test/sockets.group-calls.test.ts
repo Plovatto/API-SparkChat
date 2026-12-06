@@ -2,9 +2,9 @@ import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { groupCallParticipants } from '@/database/schema.js';
 import { listSocketEvents } from '@/docs/socket-registry.js';
-import type { TurnProvider } from '@/modules/calls/index.js';
+import { UNLOAD_LEAVE_GRACE_DIRECT_MS, type TurnProvider } from '@/modules/calls/index.js';
 import type { GroupCallStatePayload } from '@/modules/group-calls/group-call.events.js';
-import { GROUP_CALL_AVAILABILITY_CACHE_MS, type SfuActor } from '@/modules/group-calls/group-call.types.js';
+import { GROUP_CALL_AVAILABILITY_CACHE_MS, UNLOAD_LEAVE_GRACE_SFU_MS, type SfuActor } from '@/modules/group-calls/group-call.types.js';
 import { SFU_CLOSE_BLOCK_MS, SFU_CLOSE_GRACE_MS } from '@/modules/group-calls/sfu-lease.js';
 import { DEFAULT_SOCKET_EVENT_BUDGETS } from '@/sockets/socket-rate-limit.js';
 import {
@@ -12,6 +12,7 @@ import {
   GB,
   clock,
   closeScenario,
+  directCall,
   errorOf,
   groupOf,
   ids,
@@ -34,6 +35,7 @@ import {
   type Harness,
   type Member,
 } from './support/group-call-scenario.js';
+import { ManualTimers } from './support/manual-timers.js';
 import { publishOf } from './support/sdp-fixture.js';
 import { collectEvents, settle, waitForEvent, type TestClient } from './support/socket-harness.js';
 
@@ -737,5 +739,92 @@ describe('group call availability', () => {
     expect(events['group-call:availability']).toEqual(events['group-call:join']);
     const documented = JSON.stringify(listSocketEvents());
     expect(documented).toContain('group-call:availability');
+  });
+});
+
+describe('group call tab closed', () => {
+  it('removes a direct participant five minutes after the tab closed and ends the call left alone', async () => {
+    const timers = new ManualTimers();
+    const { h, alice, bob, callId } = await directCall({ schedule: timers.schedule });
+    const bobTab = await tab(h, bob);
+    bob.client.emit('group-call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
+    bob.client.disconnect();
+    await settle();
+
+    clock.now += UNLOAD_LEAVE_GRACE_DIRECT_MS;
+    const left = waitForEvent(bobTab, 'group-call:left');
+    const ended = waitForEvent(alice.client, 'group-call:ended');
+    await timers.runAll();
+    expect(await left).toEqual({ callId, reason: 'left' });
+    expect(await ended).toMatchObject({ callId, reason: 'alone' });
+    expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(bob.id);
+  });
+
+  it('removes an sfu participant thirty seconds after the tab closed and tells the others as for a leave', async () => {
+    const timers = new ManualTimers();
+    const { h, alice, carol, callId } = await sfuCall({ schedule: timers.schedule });
+    const carolTab = await tab(h, carol);
+    carol.client.emit('group-call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_SFU_MS]);
+    carol.client.disconnect();
+    await settle();
+
+    clock.now += UNLOAD_LEAVE_GRACE_SFU_MS;
+    const left = waitForEvent(carolTab, 'group-call:left');
+    const state = stateWith(alice.client, (received) => received.callId === callId && !ids(received).includes(carol.id));
+    await timers.runAll();
+    expect(await left).toEqual({ callId, reason: 'left' });
+    expect(ids(await state)).not.toContain(carol.id);
+    expect((await liveRows(h, callId)).map((row) => row.userId)).not.toContain(carol.id);
+  });
+
+  it('drops a pending unload when the same tab keeps sending heartbeats', async () => {
+    const timers = new ManualTimers();
+    const { bob, callId } = await directCall({ schedule: timers.schedule });
+    bob.client.emit('group-call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
+
+    bob.client.emit('group-call:heartbeat', { callId, device: bob.device });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
+  });
+
+  it('keeps the participant when the same tab comes back within the grace', async () => {
+    const timers = new ManualTimers();
+    const { h, alice, bob, callId } = await directCall({ schedule: timers.schedule });
+    bob.client.emit('group-call:unload', { callId });
+    await settle();
+    bob.client.disconnect();
+    await settle();
+    const returned = await tab(h, bob);
+    const resumed = waitForEvent(returned, 'group-call:state');
+    returned.emit('group-call:sync', { device: bob.device });
+    await resumed;
+
+    clock.now += UNLOAD_LEAVE_GRACE_DIRECT_MS;
+    const left = collectEvents(returned, 'group-call:left');
+    const ended = collectEvents(alice.client, 'group-call:ended');
+    await timers.runAll();
+    await settle();
+    expect(left).toHaveLength(0);
+    expect(ended).toHaveLength(0);
+    expect((await liveRows(h, callId)).map((row) => row.userId)).toContain(bob.id);
+  });
+
+  it('silently ignores an unload from a socket that is not bound to the participation or for an unknown call', async () => {
+    const timers = new ManualTimers();
+    const { h, alice, bob, dave, callId } = await directCall({ schedule: timers.schedule });
+    const bobTab = await tab(h, bob);
+    const errors = [bobTab, dave.client, alice.client].map((client) => collectEvents(client, 'error'));
+    bobTab.emit('group-call:unload', { callId });
+    dave.client.emit('group-call:unload', { callId });
+    alice.client.emit('group-call:unload', { callId: newCallId() });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
+    expect(errors.flat()).toHaveLength(0);
   });
 });

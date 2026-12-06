@@ -93,6 +93,7 @@ registerClientEvents('group-calls', {
   'group-call:join': joinPayloadSchema,
   'group-call:decline': callIdPayloadSchema,
   'group-call:leave': callIdPayloadSchema,
+  'group-call:unload': callIdPayloadSchema.openapi({ description: 'Enviado pela aba que está na chamada ao fechar (pagehide), sem resposta. Vale só do socket vinculado à participação; os outros são ignorados em silêncio. Se o mesmo vínculo continuar depois do prazo (5 minutos na topologia direct, 30 segundos no SFU, escolhido quando o evento chega), o servidor tira o participante como um group-call:leave deste aparelho' }),
   'group-call:heartbeat': heartbeatPayloadSchema,
   'group-call:sync': syncPayloadSchema,
   'group-call:signal': signalPayloadSchema,
@@ -224,6 +225,10 @@ export function registerGroupCallSocketHandlers(socket: AppSocket, deps: GroupCa
 
   socket.on('group-call:leave', (payload) => {
     handle('group-call:leave', (actor) => groupCallService.leave(actor, callIdPayloadSchema.parse(payload).callId));
+  });
+
+  socket.on('group-call:unload', (payload) => {
+    handle('group-call:unload', (actor) => groupCallService.unload(actor, callIdPayloadSchema.parse(payload).callId));
   });
 
   socket.on('group-call:heartbeat', (payload) => {

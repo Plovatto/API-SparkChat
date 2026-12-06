@@ -3,11 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { users } from '@/database/schema.js';
 import { monthKey, RELAY_CREDENTIAL_BYTES, relaySecondsOf } from '@/modules/calls/call-budget.js';
-import { CallBudget, CallRateLimiter, CallService, type GroupCallBridge } from '@/modules/calls/index.js';
+import type { ScheduleTimer } from '@/lib/keyed-timers.js';
+import { CallBudget, CallRateLimiter, CallService, UNLOAD_LEAVE_GRACE_DIRECT_MS, type GroupCallBridge } from '@/modules/calls/index.js';
 import { RETIRED_CREDENTIAL_GRACE_MS } from '@/modules/calls/turn-credential-store.js';
 import { FREE_ALLOWANCE_BYTES, HARD_STOP_BYTES } from '@/modules/realtime-quota/index.js';
 import type { SocketConnectionLimits } from '@/sockets/connection-limits.js';
 import { fakeTurn, type FakeTurn } from './support/fake-turn.js';
+import { ManualTimers } from './support/manual-timers.js';
 import { collectEvents, settle, startSocketHarness, waitForDisconnect, waitForEvent, type TestClient } from './support/socket-harness.js';
 
 type Harness = Awaited<ReturnType<typeof startSocketHarness>>;
@@ -38,12 +40,12 @@ function newCallId(): string {
 }
 
 async function setup(
-  options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge; connectionLimits?: SocketConnectionLimits } = {},
+  options: { turn?: FakeTurn; enabled?: boolean; hiddenRoom?: boolean; measuredBytes?: () => number; groups?: GroupCallBridge; connectionLimits?: SocketConnectionLimits; schedule?: ScheduleTimer } = {},
 ) {
   clock.now = Date.UTC(2026, 5, 15, 12, 0, 0);
   const { groups } = options;
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}), ...(groups ? { groups: () => groups } : {}) },
+    calls: { now: () => clock.now, ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.enabled === undefined ? {} : { enabled: options.enabled }), ...(options.measuredBytes ? { measuredBytes: options.measuredBytes } : {}), ...(groups ? { groups: () => groups } : {}), ...(options.schedule ? { schedule: options.schedule } : {}) },
     ...(options.connectionLimits ? { socketConnectionLimits: options.connectionLimits } : {}),
   });
   harness = h;
@@ -1494,6 +1496,103 @@ describe('same tab on a new socket', () => {
     const flushed = waitForEvent<{ envelope: string }>(switched, 'call:signal');
     switched.emit('call:sync', { callId, device: TAB_B });
     expect((await flushed).envelope).toBe('lost-offer');
+  });
+});
+
+describe('closing the tab during a call', () => {
+  const TAB_B = 'tab-bobby-0123456789abcdef';
+
+  async function liveCall() {
+    const timers = new ManualTimers();
+    const ctx = await setup({ schedule: timers.schedule });
+    const { h, room, aliceClient, bobClient } = ctx;
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    const accepted = Promise.all([waitForEvent(aliceClient, 'call:accepted'), waitForEvent(bobClient, 'call:accepted')]);
+    bobClient.emit('call:accept', { callId, envelope: 'accept-envelope', device: TAB_B });
+    await accepted;
+    return { ...ctx, callId, timers };
+  }
+
+  it('hangs up for the closed tab once the grace passes with no reload', async () => {
+    const { h, room, callId, aliceClient, bobClient, timers } = await liveCall();
+    bobClient.emit('call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
+    bobClient.disconnect();
+    await settle();
+
+    clock.now += UNLOAD_LEAVE_GRACE_DIRECT_MS;
+    const ended = waitForEvent<CallEndedEvent>(aliceClient, 'call:ended');
+    await timers.runAll();
+    expect(await ended).toMatchObject({ callId, reason: 'completed' });
+    const row = await callRow(h, callId);
+    expect(row.state).toBe('ended');
+    expect(row.endReason).toBe('completed');
+    expect(await systemEventTypes(h, room.id)).toContain('call.ended');
+  });
+
+  it('keeps the call when the same tab reloads within the grace', async () => {
+    const { h, bob, callId, aliceClient, bobClient, timers } = await liveCall();
+    bobClient.emit('call:unload', { callId });
+    await settle();
+    bobClient.disconnect();
+    await settle();
+    const reloaded = await h.connectAs(bob);
+    const state = waitForEvent<{ resumable?: boolean }>(reloaded, 'call:state');
+    reloaded.emit('call:sync', { callId, device: TAB_B });
+    await state;
+
+    clock.now += UNLOAD_LEAVE_GRACE_DIRECT_MS;
+    const ended = collectEvents(aliceClient, 'call:ended');
+    await timers.runAll();
+    await settle();
+    expect(ended).toHaveLength(0);
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+  });
+
+  it('cancels a ringing call at once when the caller tab closes', async () => {
+    const timers = new ManualTimers();
+    const { h, room, aliceClient, bobClient } = await setup({ schedule: timers.schedule });
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    const ended = waitForEvent<CallEndedEvent>(bobClient, 'call:ended');
+    aliceClient.emit('call:unload', { callId });
+
+    expect(await ended).toMatchObject({ callId, reason: 'cancelled' });
+    expect(timers.pendingDelays()).toEqual([]);
+  });
+
+  it('drops a pending unload when the same tab keeps sending heartbeats', async () => {
+    const { callId, bobClient, timers } = await liveCall();
+    bobClient.emit('call:unload', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
+
+    bobClient.emit('call:heartbeat', { callId });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
+  });
+
+  it('silently ignores an unload from a socket that is not bound to the call or for an unknown call', async () => {
+    const { h, bob, carol, callId, aliceClient, timers } = await liveCall();
+    const other = await h.connectAs(bob);
+    const stranger = await h.connectAs(carol);
+    const errors = [other, stranger, aliceClient].map((client) => collectEvents(client, 'error'));
+    other.emit('call:unload', { callId });
+    stranger.emit('call:unload', { callId });
+    aliceClient.emit('call:unload', { callId: newCallId() });
+    await settle();
+    expect(timers.pendingDelays()).toEqual([]);
+    expect(errors.flat()).toHaveLength(0);
+  });
+
+  it('drops a pending unload when the call ends first', async () => {
+    const { callId, aliceClient, bobClient, timers } = await liveCall();
+    bobClient.emit('call:unload', { callId });
+    await settle();
+    const ended = waitForEvent(aliceClient, 'call:ended');
+    aliceClient.emit('call:hangup', { callId });
+    await ended;
+    expect(timers.pendingDelays()).toEqual([]);
   });
 });
 

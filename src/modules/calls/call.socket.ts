@@ -48,6 +48,7 @@ registerClientEvents('calls', {
   'call:decline': callIdPayloadSchema,
   'call:silence': callIdPayloadSchema,
   'call:hangup': hangupPayloadSchema,
+  'call:unload': callIdPayloadSchema.openapi({ description: 'Enviado pela aba que está na chamada ao fechar (pagehide), sem resposta. Vale só do socket vinculado à chamada; os outros são ignorados em silêncio. Se o mesmo vínculo continuar 5 minutos depois (nenhuma recarga nem outro aparelho assumiu), o servidor encerra a chamada como um call:hangup deste aparelho' }),
   'call:signal': signalPayloadSchema,
   'call:heartbeat': heartbeatPayloadSchema,
   'call:sync': syncPayloadSchema,
@@ -218,6 +219,10 @@ export function registerCallSocketHandlers(socket: AppSocket, deps: CallSocketDe
       const input = hangupPayloadSchema.parse(payload);
       return callService.hangup(actor, input.callId, input.force === true);
     });
+  });
+
+  socket.on('call:unload', (payload) => {
+    handle('call:unload', (actor) => callService.unload(actor, callIdPayloadSchema.parse(payload).callId));
   });
 
   socket.on('call:signal', (payload) => {
