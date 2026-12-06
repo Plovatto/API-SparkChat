@@ -38,6 +38,22 @@ export interface GroupCallIncomingPayload {
   ringExpiresAt: string;
 }
 
+export interface GroupCallRoomCall {
+  callId: string;
+  kind: CallKind;
+  participants: string[];
+  startedAt: string;
+}
+
+export interface GroupCallRoomStatusPayload {
+  roomId: string;
+  call: GroupCallRoomCall | null;
+}
+
+export interface GroupCallRoomCallEntry extends GroupCallRoomCall {
+  roomId: string;
+}
+
 export type GroupCallLeftReason = Exclude<ParticipantLeaveReason, 'call-ended'>;
 
 export type GroupCallReadyTopology = Exclude<GroupTopology, 'to-direct'>;
@@ -70,6 +86,7 @@ export interface GroupCallClientToServerEvents {
   'group-call:leave': (payload: { callId: string }) => void;
   'group-call:heartbeat': (payload: { callId: string; device: string; relayed?: boolean; media?: GroupCallMediaState }) => void;
   'group-call:availability': () => void;
+  'group-call:room-calls': () => void;
   'group-call:sync': (payload?: { device?: string }) => void;
   'group-call:signal': (payload: { callId: string; to: string; envelope: string }) => void;
   'group-call:keys': (payload: { callId: string; epoch: number; envelopes: GroupCallKeyEnvelope[] }) => void;
@@ -93,4 +110,6 @@ export interface GroupCallServerToClientEvents {
   'group-call:invite-update': (payload: { callId: string; inviteeId: string; outcome: GroupCallInviteOutcome }) => void;
   'group-call:upgraded': (payload: { fromCallId: string; callId: string }) => void;
   'group-call:availability': (payload: { available: boolean }) => void;
+  'group-call:room-status': (payload: GroupCallRoomStatusPayload) => void;
+  'group-call:room-calls-result': (payload: { calls: GroupCallRoomCallEntry[] }) => void;
 }
