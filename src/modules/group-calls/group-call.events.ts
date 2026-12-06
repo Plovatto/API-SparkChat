@@ -9,6 +9,8 @@ export type GroupCallSources = Partial<Record<SfuTrackKind, string>>;
 
 export interface GroupCallParticipantView {
   userId: string;
+  nickname: string;
+  avatar: number;
   joinedAt: string;
   live: boolean;
   media?: GroupCallMediaState;

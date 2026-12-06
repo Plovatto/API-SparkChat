@@ -327,7 +327,7 @@ const callService = new CallService(io, callRepository, roomService, messageServ
   push: pushService,
   groups: groupCallBridge,
 });
-const groupCallService = new GroupCallService(io, groupCallRepository, roomService, callService, callBudget, groupCallMedia, callRateLimiter, turnProvider, {
+const groupCallService = new GroupCallService(io, groupCallRepository, roomService, userService, callService, callBudget, groupCallMedia, callRateLimiter, turnProvider, {
   enabled: groupCallsEnabled,
   push: pushService,
 });

@@ -138,6 +138,8 @@ registerServerEvents(
         participants: z.array(
           z.object({
             userId: z.string(),
+            nickname: z.string().openapi({ description: 'Apelido do participante; vazio se a conta não for encontrada' }),
+            avatar: z.number().int().openapi({ description: 'Índice do avatar padrão do participante; 0 se a conta não for encontrada' }),
             joinedAt: z.string(),
             live: z.boolean().openapi({ description: 'true enquanto o aparelho vinculado a esta participação segue conectado' }),
             media: groupMediaStateSchema

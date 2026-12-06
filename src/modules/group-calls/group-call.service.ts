@@ -29,7 +29,7 @@ import {
   type TurnProvider,
 } from '../calls/index.js';
 import type { RoomRecord, RoomService } from '../rooms/index.js';
-import { ASSISTANT_USER_ID } from '../users/index.js';
+import { ASSISTANT_USER_ID, type UserService } from '../users/index.js';
 import type {
   GroupCallIceServersPayload,
   GroupCallIncomingPayload,
@@ -132,6 +132,7 @@ export class GroupCallService {
     private readonly io: AppServer,
     private readonly repository: GroupCallRepository,
     private readonly roomService: RoomService,
+    private readonly userService: UserService,
     private readonly callService: CallService,
     private readonly budget: CallBudget,
     private readonly media: GroupCallMediaControl | null,
@@ -1261,6 +1262,7 @@ export class GroupCallService {
   private async statePayload(call: GroupCallRecord, participants: GroupParticipantRecord[]): Promise<GroupCallStatePayload> {
     const { level } = await this.budget.snapshot();
     const sources = sourcesByUser(await this.repository.openSources(call.id));
+    const profiles = await this.profilesOf(participants);
     return {
       callId: call.id,
       origin: call.origin,
@@ -1273,8 +1275,11 @@ export class GroupCallService {
       participants: participants.map((participant) => {
         const media = this.mediaStates.get(participant.id);
         const published = sources.get(participant.userId);
+        const profile = profiles.get(participant.userId);
         return {
           userId: participant.userId,
+          nickname: profile?.nickname ?? '',
+          avatar: profile?.avatar ?? 0,
           joinedAt: participant.joinedAt,
           live: this.isConnected(this.bindings.get(participant.id)),
           ...(media ? { media: { ...media } } : {}),
@@ -1282,6 +1287,25 @@ export class GroupCallService {
         };
       }),
     };
+  }
+
+  private async profilesOf(participants: GroupParticipantRecord[]): Promise<Map<string, { nickname: string; avatar: number }>> {
+    const profiles = new Map<string, { nickname: string; avatar: number }>();
+    const missing: string[] = [];
+    for (const { userId } of participants) {
+      const cached = this.userService.getCachedProfile(userId);
+      if (cached) {
+        profiles.set(userId, cached);
+      } else {
+        missing.push(userId);
+      }
+    }
+    if (missing.length > 0) {
+      for (const [userId, user] of await this.userService.getUsersByIds(missing)) {
+        profiles.set(userId, user);
+      }
+    }
+    return profiles;
   }
 
   private async requireActiveCall(callId: string): Promise<GroupCallRecord> {
