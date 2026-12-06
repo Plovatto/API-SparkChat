@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { expect, vi } from 'vitest';
+import type { ScheduleTimer } from '@/lib/keyed-timers.js';
 import type { TurnProvider } from '@/modules/calls/index.js';
 import { DIRECT_RETURN_DELAY_MS } from '@/modules/group-calls/group-call.types.js';
 import type { GroupCallStatePayload } from '@/modules/group-calls/index.js';
@@ -42,12 +43,12 @@ export function newDevice(): string {
   return randomBytes(16).toString('base64url');
 }
 
-export async function setup(options: { enabled?: boolean; withoutMedia?: boolean; turnProvider?: TurnProvider } = {}): Promise<Harness> {
+export async function setup(options: { enabled?: boolean; withoutMedia?: boolean; turnProvider?: TurnProvider; schedule?: ScheduleTimer } = {}): Promise<Harness> {
   clock.now = START;
   measured = 0;
   meterFailing = false;
   const h = await startSocketHarness({
-    calls: { now: () => clock.now, measuredBytes: readMeter, ...(options.turnProvider ? { turnProvider: options.turnProvider } : {}) },
+    calls: { now: () => clock.now, measuredBytes: readMeter, ...(options.turnProvider ? { turnProvider: options.turnProvider } : {}), ...(options.schedule ? { schedule: options.schedule } : {}) },
     groups: { enabled: options.enabled ?? true, ...(options.withoutMedia ? { withoutMedia: true } : {}) },
   });
   harness = h;
@@ -136,8 +137,8 @@ export async function liveRows(h: Harness, callId: string) {
   return h.groupCallRepository.activeParticipants(callId);
 }
 
-export async function directCall(options: { turn?: TurnProvider } = {}) {
-  const h = await setup(options.turn ? { turnProvider: options.turn } : {});
+export async function directCall(options: { turn?: TurnProvider; schedule?: ScheduleTimer } = {}) {
+  const h = await setup({ ...(options.turn ? { turnProvider: options.turn } : {}), ...(options.schedule ? { schedule: options.schedule } : {}) });
   const alice = await member(h, 'Alice');
   const bob = await member(h, 'Bobby');
   const carol = await member(h, 'Carol');
@@ -148,7 +149,7 @@ export async function directCall(options: { turn?: TurnProvider } = {}) {
   return { h, alice, bob, carol, dave, roomId, callId };
 }
 
-export async function sfuCall(options: { turn?: TurnProvider } = {}) {
+export async function sfuCall(options: { turn?: TurnProvider; schedule?: ScheduleTimer } = {}) {
   const scenario = await directCall(options);
   const state = await join(scenario.carol, scenario.callId);
   expect(state.topology).toBe('sfu');

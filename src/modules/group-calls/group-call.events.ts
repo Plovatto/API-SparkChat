@@ -86,6 +86,7 @@ export interface GroupCallClientToServerEvents {
   'group-call:join': (payload: { callId: string; device: string }) => void;
   'group-call:decline': (payload: { callId: string }) => void;
   'group-call:leave': (payload: { callId: string }) => void;
+  'group-call:unload': (payload: { callId: string }) => void;
   'group-call:heartbeat': (payload: { callId: string; device: string; relayed?: boolean; media?: GroupCallMediaState }) => void;
   'group-call:availability': () => void;
   'group-call:room-calls': () => void;

@@ -4,6 +4,7 @@ import { logger } from '../../config/logger.js';
 import { isUniqueViolation } from '../../database/unique-violation.js';
 import { AppError } from '../../lib/app-error.js';
 import { KeyedSerialQueue } from '../../lib/keyed-serial-queue.js';
+import { KeyedTimers, type ScheduleTimer } from '../../lib/keyed-timers.js';
 import type { AppServer } from '../../sockets/events.js';
 import { emitToUser, isUserSocket, joinUserSocketsToRoom, listUserSockets, userRoom } from '../../sockets/user-sockets.js';
 import { INITIAL_MESSAGES_LIMIT, systemEvent, type MessageService } from '../messages/index.js';
@@ -26,6 +27,7 @@ import {
   RESTART_GRACE_MS,
   RING_TIMEOUT_MS,
   TURN_TTL_SECONDS,
+  UNLOAD_LEAVE_GRACE_DIRECT_MS,
   type CallDegrade,
   type CallEndReason,
   type CallKind,
@@ -65,6 +67,7 @@ export interface CallServiceOptions {
   push?: CallPushNotifier;
   declineTokens?: CallDeclineTokens;
   groups?: GroupCallBridge;
+  schedule?: ScheduleTimer;
 }
 
 export interface IceServersResult {
@@ -142,6 +145,7 @@ export class CallService {
   private readonly liveCalls = new Map<string, CallRecord>();
   private readonly credentials = new TurnCredentialStore<CredentialOwner>(credentialKey);
   private readonly issuance = new KeyedSerialQueue();
+  private readonly unloadTimers: KeyedTimers;
   private readonly now: () => number;
   private readonly enabled: boolean;
   private readonly graceUntil: number;
@@ -165,6 +169,7 @@ export class CallService {
     this.push = options.push ?? null;
     this.declineTokens = options.declineTokens ?? new CallDeclineTokens({ now: this.now });
     this.groups = options.groups ?? null;
+    this.unloadTimers = new KeyedTimers((err, key) => logger.error({ err, key }, 'Failed to leave a call after its tab closed'), options.schedule);
   }
 
   async getConfig(): Promise<CallConfig> {
@@ -187,7 +192,10 @@ export class CallService {
       });
     }, SWEEP_INTERVAL_MS);
     timer.unref();
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      this.unloadTimers.clear();
+    };
   }
 
   noteDevice(actor: CallActor, device: string | undefined): void {
@@ -464,6 +472,28 @@ export class CallService {
     if (ended && role === 'callee' && call.state === 'ringing') {
       this.emitDeclinedElsewhere(call, actor.socketId);
     }
+  }
+
+  async unload(actor: CallActor, callId: string): Promise<void> {
+    if (!this.enabled) {
+      return;
+    }
+    const role = await this.boundOpenRole(actor, callId);
+    if (role) {
+      this.unloadTimers.set(credentialKey({ callId, role }), UNLOAD_LEAVE_GRACE_DIRECT_MS, () => this.leaveAfterUnload(actor, callId));
+    }
+  }
+
+  private async leaveAfterUnload(actor: CallActor, callId: string): Promise<void> {
+    if (await this.boundOpenRole(actor, callId)) {
+      await this.hangup(actor, callId);
+    }
+  }
+
+  private async boundOpenRole(actor: CallActor, callId: string): Promise<CallRole | null> {
+    const call = await this.repository.findById(callId);
+    const role = call && call.state !== 'ended' ? roleOf(call, actor.userId) : null;
+    return call && role && this.boundSocket(call, role) === actor.socketId ? role : null;
   }
 
   async transfer(actor: CallActor, input: { callId: string; envelope: string }): Promise<void> {
@@ -956,6 +986,8 @@ export class CallService {
     this.liveCalls.delete(call.id);
     this.credentials.forget({ callId: call.id, role: 'caller' });
     this.credentials.forget({ callId: call.id, role: 'callee' });
+    this.unloadTimers.cancel(credentialKey({ callId: call.id, role: 'caller' }));
+    this.unloadTimers.cancel(credentialKey({ callId: call.id, role: 'callee' }));
     this.limiter.forgetCall(call.id);
 
     const payload = { callId: call.id, reason: call.endReason ?? 'failed', endedAt: call.endedAt ?? this.nowIso() };
