@@ -45,6 +45,7 @@ export const DEFAULT_SOCKET_EVENT_BUDGETS: SocketEventBudgets = {
     'group-call:invite': roomAction,
     'group-call:candidates': roomAction,
     'group-call:availability': roomAction,
+    'group-call:room-calls': roomAction,
     'push:config': accountAction,
     'push:subscribe': accountAction,
     'push:unsubscribe': accountAction,
