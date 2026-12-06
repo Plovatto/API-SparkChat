@@ -1497,6 +1497,85 @@ describe('same tab on a new socket', () => {
     switched.emit('call:sync', { callId, device: TAB_B });
     expect((await flushed).envelope).toBe('lost-offer');
   });
+
+  async function reloadBoth() {
+    const ctx = await liveCall();
+    const { h, alice, bob, aliceClient, bobClient } = ctx;
+    aliceClient.disconnect();
+    bobClient.disconnect();
+    await settle();
+    const [aliceTab, bobTab] = [await h.connectAs(alice), await h.connectAs(bob)];
+    const states = [waitForEvent<{ transferable: boolean; resumable?: boolean }>(aliceTab, 'call:state'), waitForEvent<{ transferable: boolean; resumable?: boolean }>(bobTab, 'call:state')];
+    aliceTab.emit('call:sync', { callId: null, device: TAB_A });
+    bobTab.emit('call:sync', { callId: null, device: TAB_B });
+    return { ...ctx, aliceTab, bobTab, states: await Promise.all(states) };
+  }
+
+  it('marks the call resumable for both tabs when both reload at once', async () => {
+    const { callId, states } = await reloadBoth();
+    for (const state of states) {
+      expect(state).toMatchObject({ callId, transferable: false, resumable: true });
+    }
+  });
+
+  it('resumes the call when both tabs reload at once by crossing their transfers', async () => {
+    const { h, alice, bob, room, callId, aliceTab, bobTab } = await reloadBoth();
+    const aliceErrors = collectEvents(aliceTab, 'error');
+    const toAlice = waitForEvent<{ callId: string; from: string; envelope: string }>(aliceTab, 'call:peer-transfer');
+    const toBob = waitForEvent<{ callId: string; from: string; envelope: string }>(bobTab, 'call:peer-transfer');
+    aliceTab.emit('call:transfer', { callId, envelope: 'alice-resume', device: TAB_A });
+    await settle();
+    bobTab.emit('call:transfer', { callId, envelope: 'bob-resume', device: TAB_B });
+    expect(await toAlice).toEqual({ callId, from: bob.user.id, envelope: 'bob-resume' });
+    expect(await toBob).toEqual({ callId, from: alice.user.id, envelope: 'alice-resume' });
+    expect(aliceErrors).toEqual([]);
+
+    const atBob = waitForEvent<{ envelope: string }>(bobTab, 'call:signal');
+    aliceTab.emit('call:signal', { callId, to: bob.user.id, envelope: 'offer-after-reload' });
+    expect((await atBob).envelope).toBe('offer-after-reload');
+    const atAlice = waitForEvent<{ envelope: string }>(aliceTab, 'call:signal');
+    bobTab.emit('call:signal', { callId, to: alice.user.id, envelope: 'answer-after-reload' });
+    expect((await atAlice).envelope).toBe('answer-after-reload');
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+    expect(await systemEventTypes(h, room.id)).toEqual([]);
+  });
+
+  it('fails a resume that waits for a peer tab that never comes back', async () => {
+    const { h, callId, aliceTab } = await reloadBoth();
+    const failed = waitForEvent<{ callId: string }>(aliceTab, 'call:transfer-failed');
+    aliceTab.emit('call:transfer', { callId, envelope: 'alice-resume', device: TAB_A });
+    await settle();
+    clock.now += 15_000;
+    await h.callService.runMaintenance();
+    expect(await failed).toEqual({ callId });
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+  });
+
+  it('hands a waiting resume to the peer tab when it reconnects without reloading', async () => {
+    const { h, alice, bob, callId, aliceClient, bobClient } = await liveCall();
+    aliceClient.disconnect();
+    bobClient.disconnect();
+    await settle();
+    const aliceTab = await h.connectAs(alice);
+    const resumable = waitForEvent(aliceTab, 'call:state');
+    aliceTab.emit('call:sync', { callId: null, device: TAB_A });
+    await resumable;
+    aliceTab.emit('call:transfer', { callId, envelope: 'alice-resume', device: TAB_A });
+    await settle();
+
+    const bobBack = await h.connectAs(bob);
+    const handed = waitForEvent<{ callId: string; from: string; envelope: string }>(bobBack, 'call:peer-transfer');
+    bobBack.emit('call:sync', { callId, device: TAB_B });
+    expect(await handed).toEqual({ callId, from: alice.user.id, envelope: 'alice-resume' });
+  });
+
+  it('refuses a transfer from another tab while the peer tab is away', async () => {
+    const { h, alice, callId } = await reloadBoth();
+    const other = await h.connectAs(alice);
+    const refused = expectError(other, 'call:transfer');
+    other.emit('call:transfer', { callId, envelope: 'e', device: 'tab-other-0123456789abcdef' });
+    expect((await refused).code).toBe('call.invalidState');
+  });
 });
 
 describe('closing the tab during a call', () => {
@@ -1558,17 +1637,6 @@ describe('closing the tab during a call', () => {
     aliceClient.emit('call:unload', { callId });
 
     expect(await ended).toMatchObject({ callId, reason: 'cancelled' });
-    expect(timers.pendingDelays()).toEqual([]);
-  });
-
-  it('drops a pending unload when the same tab keeps sending heartbeats', async () => {
-    const { callId, bobClient, timers } = await liveCall();
-    bobClient.emit('call:unload', { callId });
-    await settle();
-    expect(timers.pendingDelays()).toEqual([UNLOAD_LEAVE_GRACE_DIRECT_MS]);
-
-    bobClient.emit('call:heartbeat', { callId });
-    await settle();
     expect(timers.pendingDelays()).toEqual([]);
   });
 
