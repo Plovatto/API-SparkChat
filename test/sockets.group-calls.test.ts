@@ -210,7 +210,7 @@ describe('group call lifecycle', () => {
     expect(rows.find((row) => row.userId === bob.id)?.deviceToken).toBe(otherDevice);
   });
 
-  it('ends after 5 min alone and after 4 h', async () => {
+  it('ends after 5 min alone but never for lasting long', async () => {
     const h = await setup();
     const [alice, bob] = [await member(h, 'Alice'), await member(h, 'Bobby')];
     const roomId = await groupOf(h, alice, [bob]);
@@ -228,16 +228,12 @@ describe('group call lifecycle', () => {
     const createdAt = clock.now;
     const long = await start(alice, roomId);
     await join(bob, long);
-    clock.now = createdAt + 4 * 60 * 60 * 1000 - 1;
+    clock.now = createdAt + 12 * 60 * 60 * 1000;
     alice.client.emit('group-call:heartbeat', { callId: long, device: alice.device });
     bob.client.emit('group-call:heartbeat', { callId: long, device: bob.device });
     await settle();
     await h.groupCallService.runMaintenance();
     expect((await h.groupCallRepository.findById(long))?.state).toBe('active');
-    const capped = waitForEvent<{ callId: string; reason: string }>(bob.client, 'group-call:ended');
-    clock.now += 1;
-    await h.groupCallService.runMaintenance();
-    expect(await capped).toMatchObject({ callId: long, reason: 'max-duration' });
   });
 
   it('broadcasts live false when a participant socket disconnects and live true on resume', async () => {

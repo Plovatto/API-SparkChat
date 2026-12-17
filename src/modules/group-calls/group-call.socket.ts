@@ -79,7 +79,7 @@ const roomCallSchema = z.object({
   participants: z.array(z.string()).openapi({ description: 'Ids de quem está na chamada agora, na ordem em que entraram' }),
   startedAt: z.string(),
 });
-const endReasonSchema = z.enum(['completed', 'alone', 'max-duration', 'server-restart', 'quota-exhausted', 'cancelled']);
+const endReasonSchema = z.enum(['completed', 'alone', 'server-restart', 'quota-exhausted', 'cancelled']);
 const leftReasonSchema = z.enum(['left', 'removed', 'connection-lost', 'lease-expired', 'blocked']);
 const sourceIdSchema = z.string().openapi({ description: 'Opaque id of a track this participant publishes on the SFU' });
 const sourcesSchema = z

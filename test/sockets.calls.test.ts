@@ -684,7 +684,7 @@ describe('TURN credentials', () => {
     expect((await refused).code).toBe('call.relayUnavailable');
     expect(turn.generated).toBe(1);
 
-    clock.now += 18 * 60 * 60 * 1000;
+    clock.now += 19 * 60 * 60 * 1000;
     const ended2 = waitForEvent(aliceClient, 'call:ended');
     aliceClient.emit('call:hangup', { callId: second });
     await ended2;
@@ -1250,7 +1250,37 @@ describe('long calls', () => {
     expect((await callRow(h, callId)).state).not.toBe('ended');
   });
 
-  it('still ends a call past four hours once a participant is gone', async () => {
+  it('keeps a call past four hours when a connection drops for a moment', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    clock.now += 4 * 60 * 60 * 1000 + 1_000;
+    aliceClient.emit('call:heartbeat', { callId });
+    bobClient.emit('call:heartbeat', { callId });
+    await settle();
+    bobClient.disconnect();
+    await settle();
+    clock.now += 10_000;
+    await h.callService.runMaintenance();
+
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+  });
+
+  it('keeps a call past four hours while one side still reports it alive', async () => {
+    const { h, room, aliceClient, bobClient } = await setup();
+    const callId = await ring(h, aliceClient, [bobClient], room.id);
+    await answer(aliceClient, bobClient, callId);
+    bobClient.disconnect();
+    await settle();
+    clock.now += 7 * 60 * 60 * 1000;
+    aliceClient.emit('call:heartbeat', { callId });
+    await settle();
+    await h.callService.runMaintenance();
+
+    expect((await callRow(h, callId)).state).not.toBe('ended');
+  });
+
+  it('still ends a call past four hours once a participant is gone and nobody reports it alive', async () => {
     const { h, room, aliceClient, bobClient } = await setup();
     const callId = await ring(h, aliceClient, [bobClient], room.id);
     await answer(aliceClient, bobClient, callId);
@@ -1259,7 +1289,7 @@ describe('long calls', () => {
     clock.now += 4 * 60 * 60 * 1000 + 1_000;
     await h.callService.runMaintenance();
 
-    expect((await callRow(h, callId)).endReason).toBe('completed');
+    expect((await callRow(h, callId)).endReason).toBe('connection-lost');
   });
 });
 

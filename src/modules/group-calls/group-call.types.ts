@@ -41,7 +41,7 @@ export type GroupTopology = 'direct' | 'sfu' | 'to-direct';
 
 export const SFU_TOPOLOGIES: ReadonlySet<GroupTopology> = new Set<GroupTopology>(['sfu', 'to-direct']);
 
-export type GroupCallEndReason = 'completed' | 'alone' | 'max-duration' | 'server-restart' | 'quota-exhausted' | 'cancelled';
+export type GroupCallEndReason = 'completed' | 'alone' | 'server-restart' | 'quota-exhausted' | 'cancelled';
 
 export type ParticipantLeaveReason = 'left' | 'removed' | 'connection-lost' | 'lease-expired' | 'blocked' | 'call-ended';
 

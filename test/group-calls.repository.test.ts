@@ -736,10 +736,20 @@ describe('usage', () => {
 
     expect(await repo.relaySecondsForUser('a', monthStart, iso(NOW + 60_000))).toBe(90);
     expect(await repo.relaySecondsForUser('b', monthStart, iso(NOW + 60_000))).toBe(0);
-    expect(await repo.relaySecondsForUser('a', iso(NOW + 1), iso(NOW + 60_000))).toBe(0);
 
     await repo.leave('p-a', 'left', iso(NOW + 10_000));
     expect(await repo.relaySecondsForUser('a', monthStart, iso(NOW + HOUR_MS))).toBe(40);
+  });
+
+  it('keeps counting a relayed call that started before the window', async () => {
+    await startCall('g', 'a');
+    await db.update(groupCallParticipants).set({ relayMs: 30_000, relaySince: NOW_ISO }).where(eq(groupCallParticipants.id, 'p-a'));
+    const dayLater = NOW + 30 * HOUR_MS;
+
+    expect(await repo.relaySecondsForUser('a', iso(dayLater - 24 * HOUR_MS), iso(dayLater))).toBe(24 * 3600 + 30);
+
+    await repo.leave('p-a', 'left', iso(dayLater));
+    expect(await repo.relaySecondsForUser('a', iso(dayLater), iso(dayLater + HOUR_MS))).toBe(0);
   });
 
   it('counts the live elapsed time of open sfu sessions', async () => {

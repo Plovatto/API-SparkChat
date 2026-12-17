@@ -7,7 +7,6 @@ export type CallEvent =
   | { type: 'media-up' }
   | { type: 'ring-timeout' }
   | { type: 'heartbeat-timeout' }
-  | { type: 'max-duration' }
   | { type: 'busy' };
 
 export interface CallTransition {
@@ -51,7 +50,6 @@ export function transition(state: CallState, event: CallEvent): CallTransition |
         case 'media-up':
           return { state: 'active', endReason: null };
         case 'hangup':
-        case 'max-duration':
           return ended('completed');
         case 'heartbeat-timeout':
           return ended('connection-lost');
@@ -61,7 +59,6 @@ export function transition(state: CallState, event: CallEvent): CallTransition |
     case 'active':
       switch (event.type) {
         case 'hangup':
-        case 'max-duration':
           return ended('completed');
         case 'heartbeat-timeout':
           return ended('connection-lost');

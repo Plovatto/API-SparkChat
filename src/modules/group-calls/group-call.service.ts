@@ -7,7 +7,6 @@ import type { AppServer } from '../../sockets/events.js';
 import { emitToUser, isUserSocket, listSignedInSockets, userRoom } from '../../sockets/user-sockets.js';
 import {
   issueCommittedCredential,
-  MAX_CALL_DURATION_MS,
   privateCallPeer,
   revokeRetiredUsernames,
   revokeUsernames,
@@ -711,10 +710,6 @@ export class GroupCallService {
       return;
     }
     const nowMs = this.now();
-    if (nowMs - Date.parse(call.createdAt) >= MAX_CALL_DURATION_MS) {
-      await this.endCall(callId, 'max-duration');
-      return;
-    }
     if (!this.topologyOf(call)) {
       await this.endCall(callId, 'server-restart');
       return;
