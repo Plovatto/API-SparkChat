@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
 import { elapsedMsSql } from '../../database/elapsed-ms.js';
@@ -196,20 +196,22 @@ export class CallRepository {
     return rows.length > 0;
   }
 
-  async relaySecondsForUser(userId: string, monthStartIso: string, nowIso: string): Promise<number> {
+  async relaySecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number> {
     const rows = await this.db
       .select()
       .from(calls)
       .where(
         and(
-          sql`${calls.answeredAt} >= ${monthStartIso}`,
+          isNotNull(calls.answeredAt),
+          or(isNull(calls.endedAt), gt(calls.endedAt, fromIso)),
           or(eq(calls.callerId, userId), eq(calls.calleeId, userId)),
         ),
       );
-    const nowMs = Date.parse(nowIso);
+    const fromMs = Date.parse(fromIso);
+    const toMs = Date.parse(toIso);
     return rows.reduce((total, row) => {
       const record = toRecord(row);
-      return total + (record.callerId === userId ? relaySecondsOf(record, 'caller', nowMs) : 0) + (record.calleeId === userId ? relaySecondsOf(record, 'callee', nowMs) : 0);
+      return total + (record.callerId === userId ? relaySecondsOf(record, 'caller', toMs, fromMs) : 0) + (record.calleeId === userId ? relaySecondsOf(record, 'callee', toMs, fromMs) : 0);
     }, 0);
   }
 

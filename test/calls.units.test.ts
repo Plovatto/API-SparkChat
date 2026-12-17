@@ -9,7 +9,7 @@ import {
 } from '@/modules/calls/call-budget.js';
 import { CallRateLimiter } from '@/modules/calls/call.rate-limiter.js';
 import { transition, type CallEvent } from '@/modules/calls/call.state.js';
-import { MAX_CALL_DURATION_MS, TURN_TTL_SECONDS } from '@/modules/calls/call.types.js';
+import { TURN_TTL_SECONDS } from '@/modules/calls/call.types.js';
 import type { CallRecord, CallState } from '@/modules/calls/call.types.js';
 import { CREDENTIAL_REUSE_MIN_REMAINING_MS, RETIRED_CREDENTIAL_GRACE_MS, TurnCredentialStore } from '@/modules/calls/turn-credential-store.js';
 import { createCloudflareTurnProvider, revokeRetiredUsernames, stripPort53 } from '@/modules/calls/turn-credentials.js';
@@ -26,7 +26,6 @@ describe('call state transitions', () => {
     { type: 'media-up' },
     { type: 'ring-timeout' },
     { type: 'heartbeat-timeout' },
-    { type: 'max-duration' },
     { type: 'busy' },
   ];
 
@@ -43,7 +42,6 @@ describe('call state transitions', () => {
       'media-up': null,
       'ring-timeout': 'ended:missed',
       'heartbeat-timeout': null,
-      'max-duration': null,
       busy: 'ended:busy',
     },
     accepted: {
@@ -54,7 +52,6 @@ describe('call state transitions', () => {
       'media-up': 'active',
       'ring-timeout': null,
       'heartbeat-timeout': 'ended:connection-lost',
-      'max-duration': 'ended:completed',
       busy: null,
     },
     active: {
@@ -65,7 +62,6 @@ describe('call state transitions', () => {
       'media-up': null,
       'ring-timeout': null,
       'heartbeat-timeout': 'ended:connection-lost',
-      'max-duration': 'ended:completed',
       busy: null,
     },
     ended: Object.fromEntries(events.map((event) => [label(event), null])),
@@ -219,6 +215,12 @@ describe('relay seconds per participant', () => {
 
   it('keeps counting the whole call while the credentials stay live, as for clients that never report', () => {
     expect(relaySecondsOf({ ...base, calleeRelaySince: answeredAt }, 'callee', threeHoursLater)).toBe(3 * 3600);
+  });
+
+  it('only counts the part of a long call that falls inside the limit window', () => {
+    const windowStart = threeHoursLater - 3_600_000;
+    expect(relaySecondsOf({ ...base, callerRelaySince: answeredAt }, 'caller', threeHoursLater, windowStart)).toBe(3600);
+    expect(relaySecondsOf({ ...base, callerRelayMs: 2 * 3_600_000 }, 'caller', threeHoursLater, windowStart)).toBe(3600);
   });
 
   it('never goes negative when the window starts after the end', () => {
@@ -408,9 +410,9 @@ describe('turn credentials for long healthy calls', () => {
 });
 
 describe('turn credential lifetime', () => {
-  it('lasts one hour and the refresh cap covers a full length call', () => {
+  it('lasts one hour and the refresh cap covers a call that lasts the whole day', () => {
     expect(TURN_TTL_SECONDS).toBe(3_600);
-    const refreshes = Math.floor(MAX_CALL_DURATION_MS / (40 * 60 * 1000));
+    const refreshes = Math.floor((24 * 60 * 60 * 1000) / (40 * 60 * 1000));
     let now = 0;
     const limiter = new CallRateLimiter(() => now);
     expect(limiter.tryIceServers('c', 'u')).toBe(true);

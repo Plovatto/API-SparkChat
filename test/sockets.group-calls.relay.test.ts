@@ -4,7 +4,7 @@ import { listSocketEvents } from '@/docs/socket-registry.js';
 import { groupCallParticipants } from '@/database/schema.js';
 import { MONTHLY_MEDIA_SECONDS_PER_USER, DAILY_MEDIA_SECONDS_PER_USER } from '@/modules/calls/call-budget.js';
 import { SIGNAL_QUEUE_TTL_MS } from '@/modules/calls/call.signal-queue.js';
-import { MAX_CALL_DURATION_MS, MAX_ENVELOPE_LENGTH } from '@/modules/calls/call.types.js';
+import { MAX_ENVELOPE_LENGTH } from '@/modules/calls/call.types.js';
 import { RETIRED_CREDENTIAL_GRACE_MS } from '@/modules/calls/turn-credential-store.js';
 import { STUN_ONLY_SERVERS } from '@/modules/calls/turn-credentials.js';
 import { GroupKeyStore } from '@/modules/group-calls/group-call.key-store.js';
@@ -555,7 +555,7 @@ describe('group call key replay', () => {
   });
 
   it('forgets the envelopes when the call ends', async () => {
-    const { h, alice, bob, callId } = await sfuCall();
+    const { h, alice, bob, carol, callId } = await sfuCall();
     const epoch = await epochOf(h, callId);
     const remember = vi.spyOn(GroupKeyStore.prototype, 'remember');
     alice.client.emit('group-call:keys', { callId, epoch, envelopes: [{ to: bob.id, envelope: 'k' }] });
@@ -565,10 +565,10 @@ describe('group call key replay', () => {
     const bobId = (await rowOf(h, callId, bob)).id;
     expect(store.latestFor(callId, bobId, epoch)).toHaveLength(1);
 
-    clock.now += MAX_CALL_DURATION_MS;
-    await h.groupCallService.runMaintenance();
+    alice.client.emit('group-call:leave', { callId });
+    carol.client.emit('group-call:leave', { callId });
 
-    expect((await h.groupCallRepository.findById(callId))?.state).toBe('ended');
+    await vi.waitFor(async () => expect((await h.groupCallRepository.findById(callId))?.state).toBe('ended'));
     expect(store.latestFor(callId, bobId, epoch)).toEqual([]);
   });
 });

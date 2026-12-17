@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type Column, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, or, sql, type Column, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
@@ -420,9 +420,10 @@ export class GroupCallRepository implements SfuUsageSource {
     const rows = await this.db
       .select()
       .from(groupCallParticipants)
-      .where(and(eq(groupCallParticipants.userId, userId), gte(groupCallParticipants.joinedAt, fromIso)));
-    const nowMs = Date.parse(toIso);
-    return rows.reduce((total, row) => total + relayWindowSeconds(row.relayMs, row.relaySince, row.leftAt, nowMs), 0);
+      .where(and(eq(groupCallParticipants.userId, userId), or(isNull(groupCallParticipants.leftAt), gt(groupCallParticipants.leftAt, fromIso))));
+    const fromMs = Date.parse(fromIso);
+    const toMs = Date.parse(toIso);
+    return rows.reduce((total, row) => total + relayWindowSeconds(row.relayMs, row.relaySince, row.leftAt, toMs, fromMs), 0);
   }
 
   async sfuSecondsForUser(userId: string, fromIso: string, toIso: string): Promise<number> {

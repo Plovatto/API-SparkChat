@@ -18,11 +18,11 @@ import type { CallRepository } from './call.repository.js';
 import { isLiveState, LIVE_CALL_STATES, peerRoleOf, transition, type CallEvent } from './call.state.js';
 import {
   HEARTBEAT_TIMEOUT_MS,
+  LONG_CALL_MS,
   PEER_PRESENCE_MS,
   PEER_RESUME_GRACE_MS,
   TAKEOVER_SILENCE_MS,
   TRANSFER_PENDING_MS,
-  MAX_CALL_DURATION_MS,
   MAX_ENVELOPE_LENGTH,
   RESTART_GRACE_MS,
   RING_TIMEOUT_MS,
@@ -242,7 +242,7 @@ export class CallService {
     if (!call || this.now() < this.graceUntil || !isLiveState(call.state) || this.hasConnectedParticipant(call)) {
       return;
     }
-    const silentFor = this.now() - Math.max(this.lastBeatOf(call, 'caller'), this.lastBeatOf(call, 'callee'), this.connectedAt.get(call.id) ?? 0);
+    const silentFor = this.now() - Math.max(this.lastBeatOfAny(call), this.connectedAt.get(call.id) ?? 0);
     if (silentFor < ABANDONED_CALL_MS) {
       return;
     }
@@ -800,6 +800,17 @@ export class CallService {
     return this.beats.get(call.id)?.[role] ?? Date.parse(call.lastHeartbeatAt ?? call.answeredAt ?? call.createdAt);
   }
 
+  private lastBeatOfAny(call: CallRecord): number {
+    return Math.max(this.lastBeatOf(call, 'caller'), this.lastBeatOf(call, 'callee'));
+  }
+
+  private isAbandonedLongCall(call: CallRecord, current: number): boolean {
+    if (!call.answeredAt || current - Date.parse(call.answeredAt) < LONG_CALL_MS) {
+      return false;
+    }
+    return current >= this.graceUntil && !this.bothParticipantsConnected(call) && current - this.lastBeatOfAny(call) >= HEARTBEAT_TIMEOUT_MS;
+  }
+
   private mayTakeOver(call: CallRecord, role: CallRole, socketId: string): boolean {
     return this.canTakeOver(call, role, socketId) || this.isSameDevice(call, role, socketId) || this.now() - this.lastBeatOf(call, role) >= TAKEOVER_SILENCE_MS;
   }
@@ -1232,8 +1243,8 @@ export class CallService {
         continue;
       }
 
-      if (call.answeredAt && current - Date.parse(call.answeredAt) >= MAX_CALL_DURATION_MS && !this.bothParticipantsConnected(call)) {
-        await this.finish(call.id, { type: 'max-duration' }, Date.parse(call.answeredAt) + MAX_CALL_DURATION_MS);
+      if (this.isAbandonedLongCall(call, current)) {
+        await this.finish(call.id, { type: 'heartbeat-timeout' }, this.lastBeatOfAny(call));
         continue;
       }
 
