@@ -5,4 +5,4 @@ export { createWebPushSender } from './push.sender.js';
 export { buildMessagePushPayload, buildReminderPushPayload, PushService, pushTopic, reminderTopic } from './push.service.js';
 export { registerPushSocketHandlers } from './push.socket.js';
 export { PushDeliveryError } from './push.types.js';
-export type { PushPayload, PushSender, PushSendOptions } from './push.types.js';
+export type { PushSender, PushSendOptions } from './push.types.js';

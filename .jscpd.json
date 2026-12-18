@@ -1,0 +1,20 @@
+{
+  "path": [
+    "src"
+  ],
+  "ignore": [
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/test/**",
+    "**/locales/**",
+    "**/*.json"
+  ],
+  "minLines": 6,
+  "minTokens": 60,
+  "reporters": [
+    "console"
+  ],
+  "absolute": false,
+  "gitignore": true,
+  "threshold": 0.49
+}

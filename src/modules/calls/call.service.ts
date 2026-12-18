@@ -20,7 +20,6 @@ import {
   HEARTBEAT_TIMEOUT_MS,
   LONG_CALL_MS,
   PEER_PRESENCE_MS,
-  PEER_RESUME_GRACE_MS,
   TAKEOVER_SILENCE_MS,
   TRANSFER_PENDING_MS,
   MAX_ENVELOPE_LENGTH,
@@ -1210,7 +1209,7 @@ export class CallService {
     if (this.isSocketConnected(peerSocket)) {
       return true;
     }
-    return this.now() - this.lastBeatOf(call, peerRole) < PEER_RESUME_GRACE_MS;
+    return this.now() - this.lastBeatOf(call, peerRole) < HEARTBEAT_TIMEOUT_MS;
   }
 
   private isResumingTogether(call: CallRecord, role: CallRole, socketId: string): boolean {
