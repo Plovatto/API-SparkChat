@@ -102,8 +102,6 @@ export type PublicUser = z.infer<typeof publicUserSchema>;
 
 export const nicknameAvailabilityStatusSchema = z.enum(['available', 'taken', 'invalid']).openapi('NicknameAvailabilityStatus');
 
-export type NicknameAvailabilityStatus = z.infer<typeof nicknameAvailabilityStatusSchema>;
-
 export interface SessionSummary {
   id: string;
   authMethod: AuthMethod;

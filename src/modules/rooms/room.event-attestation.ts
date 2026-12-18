@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { SystemEvent } from '../messages/index.js';
 
 export const MAX_ATTESTATION_LENGTH = 1200;
-export const ATTESTATION_PARAM = 'att';
+const ATTESTATION_PARAM = 'att';
 
 const SIGNATURE_PATTERN = /^[A-Za-z0-9_-]{86}$/;
 

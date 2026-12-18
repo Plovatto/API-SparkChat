@@ -11,7 +11,6 @@ export type CallDegrade = 'none' | 'video-360';
 export const RING_TIMEOUT_MS = 45_000;
 export const HEARTBEAT_TIMEOUT_MS = 180_000;
 export const TAKEOVER_SILENCE_MS = 75_000;
-export const PEER_RESUME_GRACE_MS = HEARTBEAT_TIMEOUT_MS;
 export const PEER_PRESENCE_MS = 30_000;
 export const TRANSFER_PENDING_MS = 15_000;
 export const LONG_CALL_MS = 4 * 60 * 60 * 1000;

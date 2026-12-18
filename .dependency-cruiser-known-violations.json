@@ -1,0 +1,493 @@
+[
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.crypto.ts",
+    "to": "src/modules/messages/message.encrypted-fields.ts",
+    "unresolvedTo": "../messages/message.encrypted-fields.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.crypto.ts",
+    "to": "src/modules/rooms/room.key-envelope.ts",
+    "unresolvedTo": "../rooms/room.key-envelope.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.agent.ts",
+    "unresolvedTo": "../assistant/assistant.agent.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.help-catalog.ts",
+    "unresolvedTo": "../assistant/assistant.help-catalog.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.host.ts",
+    "unresolvedTo": "../assistant/assistant.host.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.prompt.ts",
+    "unresolvedTo": "../assistant/assistant.prompt.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.quick-reply.ts",
+    "unresolvedTo": "../assistant/assistant.quick-reply.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.seal.ts",
+    "unresolvedTo": "../assistant/assistant.seal.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/ai/ai.service.ts",
+    "to": "src/modules/assistant/assistant.toolbox.ts",
+    "unresolvedTo": "../assistant/assistant.toolbox.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/assistant.agent.ts",
+    "to": "src/modules/ai/ai.provider.ts",
+    "unresolvedTo": "../ai/ai.provider.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/assistant.scheduler.ts",
+    "to": "src/modules/push/push.service.ts",
+    "unresolvedTo": "../push/push.service.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/assistant.seal.ts",
+    "to": "src/modules/ai/ai.crypto.ts",
+    "unresolvedTo": "../ai/ai.crypto.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/assistant.toolbox.ts",
+    "to": "src/modules/ai/ai.provider.ts",
+    "unresolvedTo": "../ai/ai.provider.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/look.service.ts",
+    "to": "src/modules/users/user.model.ts",
+    "unresolvedTo": "../users/user.model.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/look.service.ts",
+    "to": "src/modules/users/user.service.ts",
+    "unresolvedTo": "../users/user.service.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/scheduled.delivery.ts",
+    "to": "src/modules/messages/message.dispatch.ts",
+    "unresolvedTo": "../messages/message.dispatch.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/scheduled.delivery.ts",
+    "to": "src/modules/messages/message.service.ts",
+    "unresolvedTo": "../messages/message.service.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/scheduled.delivery.ts",
+    "to": "src/modules/messages/room-presence.service.ts",
+    "unresolvedTo": "../messages/room-presence.service.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/assistant/tools/status.tool.ts",
+    "to": "src/modules/users/user.model.ts",
+    "unresolvedTo": "../../users/user.model.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/gifs/gifs.klipy.ts",
+    "to": "src/modules/link-preview/link-preview.http.ts",
+    "unresolvedTo": "../link-preview/link-preview.http.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/gifs/gifs.media.ts",
+    "to": "src/modules/link-preview/link-preview.http.ts",
+    "unresolvedTo": "../link-preview/link-preview.http.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/gifs/gifs.media.ts",
+    "to": "src/modules/link-preview/link-preview.image-proxy.ts",
+    "unresolvedTo": "../link-preview/link-preview.image-proxy.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/gifs/gifs.media.ts",
+    "to": "src/modules/link-preview/link-preview.ssrf-guard.ts",
+    "unresolvedTo": "../link-preview/link-preview.ssrf-guard.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/group-calls/sfu-client.ts",
+    "to": "src/modules/calls/turn-credentials.ts",
+    "unresolvedTo": "../calls/turn-credentials.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.events.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.repository.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.schedule.socket.ts",
+    "to": "src/modules/assistant/scheduled.service.ts",
+    "unresolvedTo": "../assistant/scheduled.service.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.schemas.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.service.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.socket.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/modules/messages/message.types.ts",
+    "to": "src/modules/assistant/assistant.card.ts",
+    "unresolvedTo": "../assistant/assistant.card.js",
+    "dependencyTypes": [
+      "local",
+      "type-only",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "module-through-index"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/config/key-transparency-env.ts",
+    "to": "src/modules/transparency/transparency.signer.ts",
+    "unresolvedTo": "../modules/transparency/transparency.signer.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "shared-code-stays-generic"
+    }
+  },
+  {
+    "type": "dependency",
+    "from": "src/middleware/auth.ts",
+    "to": "src/modules/users/user.session-signature.ts",
+    "unresolvedTo": "../modules/users/user.session-signature.js",
+    "dependencyTypes": [
+      "local",
+      "import"
+    ],
+    "rule": {
+      "severity": "error",
+      "name": "shared-code-stays-generic"
+    }
+  }
+]

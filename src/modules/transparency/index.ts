@@ -2,8 +2,6 @@ export type { TransparencyClientToServerEvents, TransparencyServerToClientEvents
 export { TransparencyLog } from './transparency.log.js';
 export { TransparencyRepository } from './transparency.repository.js';
 export { registerTransparencySocketHandlers } from './transparency.socket.js';
-export { TransparencyService, type KeyDirectory } from './transparency.service.js';
-export { resolveHeadSigner } from './transparency.signing-key.js';
-export { TreeHeadSigner, verifySignedTreeHead, type SignedTreeHead } from './transparency.signer.js';
-export { buildWitnessTargets, WitnessPublisher } from './transparency.witness.js';
+export { TransparencyService } from './transparency.service.js';
+export { TreeHeadSigner } from './transparency.signer.js';
 export { setupTransparency } from './transparency.setup.js';
