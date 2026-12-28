@@ -3,12 +3,14 @@ import type { BatchItem } from 'drizzle-orm/batch';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
 import { elapsedMsSql } from '../../database/elapsed-ms.js';
+import { ringingInvite } from '../../database/partial-index-predicates.js';
 import { groupCallInvites, groupCallParticipants, groupCalls, groupCallSfuSessions, groupCallTracks } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import { isUniqueViolation } from '../../database/unique-violation.js';
 import { relayWindowSeconds } from '../calls/index.js';
 import {
   isAudioKind,
+  LIVE_GROUP_CALL_STATES,
   MAX_GROUP_CALL_PARTICIPANTS,
   type CountedPull,
   type GroupCallEndReason,
@@ -289,7 +291,7 @@ export class GroupCallRepository implements SfuUsageSource {
   }
 
   async findLive(): Promise<GroupCallRecord[]> {
-    const rows = await this.db.select().from(groupCalls).where(ne(groupCalls.state, 'ended'));
+    const rows = await this.db.select().from(groupCalls).where(inArray(groupCalls.state, LIVE_GROUP_CALL_STATES));
     return rows.map(toCallRecord);
   }
 
@@ -488,7 +490,7 @@ export class GroupCallRepository implements SfuUsageSource {
     const rows = await this.db
       .update(groupCallInvites)
       .set({ state: 'expired' })
-      .where(and(eq(groupCallInvites.state, 'ringing'), lte(groupCallInvites.expiresAt, nowIso)))
+      .where(and(ringingInvite(groupCallInvites), lte(groupCallInvites.expiresAt, nowIso)))
       .returning();
     return rows.map(toInviteRecord);
   }

@@ -24,6 +24,8 @@ export function peerRoleOf(role: CallRole): CallRole {
 
 export const LIVE_CALL_STATES: CallState[] = ['accepted', 'active'];
 
+export const OPEN_CALL_STATES: CallState[] = ['ringing', ...LIVE_CALL_STATES];
+
 export function isLiveState(state: CallState): boolean {
   return LIVE_CALL_STATES.includes(state);
 }
