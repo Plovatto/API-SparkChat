@@ -302,6 +302,13 @@
       "when": 1796175851679,
       "tag": "0042_clammy_ulik",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1798478516080,
+      "tag": "0043_misty_dragon_man",
+      "breakpoints": true
     }
   ]
 }

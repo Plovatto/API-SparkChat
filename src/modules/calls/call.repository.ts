@@ -1,10 +1,12 @@
-import { and, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { noLiveGroupParticipation, noOpenCall } from '../../database/call-occupancy.js';
+import { endedWithUnrevokedCredentials } from '../../database/partial-index-predicates.js';
 import { elapsedMsSql } from '../../database/elapsed-ms.js';
 import { callUsage, calls } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import { BITRATE_CEILING_BYTES_PER_SECOND, relaySecondsOf } from './call-budget.js';
+import { OPEN_CALL_STATES } from './call.state.js';
 import type { CallEndReason, CallKind, CallRecord, CallRole, CallState } from './call.types.js';
 
 type CallRow = typeof calls.$inferSelect;
@@ -61,14 +63,14 @@ export class CallRepository {
     const [row] = await this.db
       .select()
       .from(calls)
-      .where(and(ne(calls.state, 'ended'), or(eq(calls.callerId, userId), eq(calls.calleeId, userId))))
+      .where(and(inArray(calls.state, OPEN_CALL_STATES), or(eq(calls.callerId, userId), eq(calls.calleeId, userId))))
       .orderBy(calls.createdAt)
       .limit(1);
     return row ? toRecord(row) : null;
   }
 
   async findOpen(): Promise<CallRecord[]> {
-    const rows = await this.db.select().from(calls).where(ne(calls.state, 'ended'));
+    const rows = await this.db.select().from(calls).where(inArray(calls.state, OPEN_CALL_STATES));
     return rows.map(toRecord);
   }
 
@@ -219,9 +221,7 @@ export class CallRepository {
     const rows = await this.db
       .select()
       .from(calls)
-      .where(
-        and(eq(calls.state, 'ended'), isNull(calls.turnRevokedAt), or(isNotNull(calls.turnUsername), isNotNull(calls.calleeTurnUsername))),
-      )
+      .where(endedWithUnrevokedCredentials(calls))
       .limit(limit);
     return rows.map(toRecord);
   }

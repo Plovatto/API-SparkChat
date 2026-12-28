@@ -1,4 +1,5 @@
-import { and, asc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, sql, type SQL } from 'drizzle-orm';
+import { pendingSnooze } from '../../database/partial-index-predicates.js';
 import { reminders } from '../../database/schema.js';
 import type { Database } from '../../database/turso-client.js';
 import type { Recurrence } from './assistant.card.js';
@@ -55,13 +56,12 @@ export class RemindersRepository {
     return row ?? null;
   }
 
-  listDue(now: number, limit: number): Promise<ReminderRow[]> {
-    return this.db
-      .select()
-      .from(reminders)
-      .where(and(eq(reminders.status, 'active'), or(lte(reminders.nextFireAt, now), lte(reminders.snoozeAt, now))))
-      .orderBy(asc(reminders.nextFireAt))
-      .limit(limit);
+  async listDue(now: number, limit: number): Promise<ReminderRow[]> {
+    const dueBy = (...conditions: SQL[]) =>
+      this.db.select().from(reminders).where(and(eq(reminders.status, 'active'), ...conditions)).orderBy(asc(reminders.nextFireAt)).limit(limit);
+    const [scheduled, snoozed] = await Promise.all([dueBy(lte(reminders.nextFireAt, now)), dueBy(pendingSnooze(reminders), lte(reminders.snoozeAt, now))]);
+    const byId = new Map([...scheduled, ...snoozed].map((row) => [row.id, row]));
+    return [...byId.values()].sort((first, second) => first.nextFireAt - second.nextFireAt).slice(0, limit);
   }
 
   async claim(row: ReminderRow, update: FireUpdate): Promise<ReminderRow | null> {

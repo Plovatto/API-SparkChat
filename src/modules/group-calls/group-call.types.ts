@@ -37,6 +37,8 @@ export type GroupCallOrigin = 'room' | 'private';
 
 export type GroupCallState = 'pending' | 'active' | 'ended';
 
+export const LIVE_GROUP_CALL_STATES: GroupCallState[] = ['pending', 'active'];
+
 export type GroupTopology = 'direct' | 'sfu' | 'to-direct';
 
 export const SFU_TOPOLOGIES: ReadonlySet<GroupTopology> = new Set<GroupTopology>(['sfu', 'to-direct']);

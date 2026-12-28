@@ -1,0 +1,6 @@
+CREATE INDEX `calls_unrevoked_credentials_idx` ON `calls` (`ended_at`) WHERE "calls"."state" = 'ended' and "calls"."turn_revoked_at" is null and ("calls"."turn_username" is not null or "calls"."callee_turn_username" is not null);--> statement-breakpoint
+CREATE INDEX `group_call_invites_ringing_expiry_idx` ON `group_call_invites` (`expires_at`) WHERE "group_call_invites"."state" = 'ringing';--> statement-breakpoint
+CREATE INDEX `group_call_participants_departed_credentials_idx` ON `group_call_participants` (`left_at`) WHERE "group_call_participants"."left_at" is not null and "group_call_participants"."turn_username" is not null;--> statement-breakpoint
+CREATE INDEX `group_call_sfu_sessions_open_idx` ON `group_call_sfu_sessions` (`created_at`) WHERE "group_call_sfu_sessions"."closed_at" IS NULL;--> statement-breakpoint
+CREATE INDEX `group_call_tracks_open_idx` ON `group_call_tracks` (`created_at`,`mid`) WHERE "group_call_tracks"."closed_at" IS NULL;--> statement-breakpoint
+CREATE INDEX `reminders_snooze_idx` ON `reminders` (`snooze_at`) WHERE "reminders"."snooze_at" is not null;

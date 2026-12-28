@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import { endedWithUnrevokedCredentials, pendingSnooze, ringingInvite } from './partial-index-predicates.js';
 import type { QuickReply, Recurrence } from '../modules/assistant/assistant.card.js';
 import type { LinkPreviewCacheRecord } from '../modules/link-preview/link-preview.types.js';
 import type { SystemEvent } from '../modules/messages/message.system-events.js';
@@ -297,6 +298,7 @@ export const calls = sqliteTable(
     index('calls_state_idx').on(table.state),
     index('calls_caller_id_idx').on(table.callerId),
     index('calls_callee_id_idx').on(table.calleeId),
+    index('calls_unrevoked_credentials_idx').on(table.endedAt).where(endedWithUnrevokedCredentials(table)),
   ],
 );
 
@@ -371,6 +373,9 @@ export const groupCallParticipants = sqliteTable(
       .where(sql`${table.leftAt} IS NULL`),
     index('group_call_participants_call_id_idx').on(table.callId),
     index('group_call_participants_user_joined_idx').on(table.userId, table.joinedAt),
+    index('group_call_participants_departed_credentials_idx')
+      .on(table.leftAt)
+      .where(sql`${table.leftAt} is not null and ${table.turnUsername} is not null`),
   ],
 );
 
@@ -390,6 +395,7 @@ export const groupCallInvites = sqliteTable(
       .on(table.callId, table.inviteeId)
       .where(sql`${table.state} = 'ringing'`),
     index('group_call_invites_invitee_id_idx').on(table.inviteeId),
+    index('group_call_invites_ringing_expiry_idx').on(table.expiresAt).where(ringingInvite(table)),
   ],
 );
 
@@ -409,6 +415,9 @@ export const groupCallSfuSessions = sqliteTable(
     index('group_call_sfu_sessions_call_id_idx').on(table.callId),
     index('group_call_sfu_sessions_participant_id_idx').on(table.participantId),
     index('group_call_sfu_sessions_user_id_idx').on(table.userId),
+    index('group_call_sfu_sessions_open_idx')
+      .on(table.createdAt)
+      .where(sql`${table.closedAt} IS NULL`),
     index('group_call_sfu_sessions_close_requested_idx')
       .on(table.closeRequestedAt)
       .where(sql`${table.closedAt} IS NULL`),
@@ -436,6 +445,9 @@ export const groupCallTracks = sqliteTable(
       .on(table.sessionId, table.mid)
       .where(sql`${table.closedAt} IS NULL`),
     index('group_call_tracks_source_track_id_idx').on(table.sourceTrackId),
+    index('group_call_tracks_open_idx')
+      .on(table.createdAt, table.mid)
+      .where(sql`${table.closedAt} IS NULL`),
     index('group_call_tracks_close_requested_idx')
       .on(table.closeRequestedAt)
       .where(sql`${table.closedAt} IS NULL`),
@@ -528,7 +540,11 @@ export const reminders = sqliteTable(
     snoozeAt: integer('snooze_at'),
     createdAt: integer('created_at').notNull(),
   },
-  (table) => [index('reminders_status_next_fire_idx').on(table.status, table.nextFireAt), index('reminders_user_idx').on(table.userId)],
+  (table) => [
+    index('reminders_status_next_fire_idx').on(table.status, table.nextFireAt),
+    index('reminders_snooze_idx').on(table.snoozeAt).where(pendingSnooze(table)),
+    index('reminders_user_idx').on(table.userId),
+  ],
 );
 
 export const scheduledMessages = sqliteTable(
